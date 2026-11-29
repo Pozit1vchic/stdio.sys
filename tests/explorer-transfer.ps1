@@ -199,6 +199,18 @@ try {
         $install = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 20, 'stdio.lab.copy-install')
         if ($install) { throw "Copy accounting refused to install, Win32 error $install." }
         $labReady = $true
+        if ($ProfileCopyPhases) {
+            $phaseSites = @(0x1c985f, 0x098e4f) | ForEach-Object {
+                $address = [IntPtr]::Add($image.BaseAddress, $_)
+                [pscustomobject]@{
+                    Address = $address
+                    Original = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $address, 5))
+                }
+            }
+            $install = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 41,
+                'stdio.lab.copy-phase-install')
+            if ($install) { throw "Copy phase profiling refused to install, Win32 error $install." }
+        }
     }
     $patcher = $explorer.Modules | Where-Object ModuleName -eq ExplorerPatcher.amd64.dll
     $destination = $view.Document.Folder
@@ -471,8 +483,19 @@ try {
                     'stdio.lab.copy-profile-ticks')
                 $peak = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 40,
                     'stdio.lab.copy-profile-peak')
+                $queueTicks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 42,
+                    'stdio.lab.copy-queue-ticks')
+                $itemTicks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 43,
+                    'stdio.lab.copy-item-ticks')
+                $queues = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 44,
+                    'stdio.lab.copy-queue-count')
+                $items = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 45,
+                    'stdio.lab.copy-item-count')
                 if (!$peak -or $first -lt $submittedTick -or $last -lt $first -or $sum -le 0) {
                     throw 'Explorer returned invalid copy phase counters.'
+                }
+                if ($items -ne $FileCount -or $queues -ne 1 -or $itemTicks -lt $sum) {
+                    throw "Unexpected copy phase coverage: $queues queue initializations and $items file operations."
                 }
                 $msPerTick = 1000 / [double][Diagnostics.Stopwatch]::Frequency
                 $result | Add-Member -NotePropertyMembers @{
@@ -480,6 +503,9 @@ try {
                     CopyCallWindowMs = [Math]::Round(($last - $first) * $msPerTick, 2)
                     TotalCopyCallMs = [Math]::Round($sum * $msPerTick, 2)
                     PeakConcurrentCopyCalls = $peak
+                    QueueInitializationMs = [Math]::Round($queueTicks * $msPerTick, 2)
+                    FileOperationTotalMs = [Math]::Round($itemTicks * $msPerTick, 2)
+                    FileOperationOutsideCopyMs = [Math]::Round(($itemTicks - $sum) * $msPerTick, 2)
                 }
             }
             $result
@@ -493,6 +519,10 @@ try {
             $restored = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 22, 'stdio.lab.copy-remove')
             if ($restored -or [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $copyCall, 7)) -ne $originalCopy) {
                 throw "Could not restore native copy call, Win32 error $restored."
+            }
+            foreach ($site in $phaseSites) {
+                if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $site.Address, 5)) -ne
+                    $site.Original) { throw 'A copy profiling call site was not restored.' }
             }
         } catch { $labCleanupError = $_ }
     }

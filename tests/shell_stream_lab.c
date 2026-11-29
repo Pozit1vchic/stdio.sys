@@ -755,6 +755,9 @@ static volatile LONG copy_enabled, copy_accounted, copy_active;
 static volatile LONG64 copy_finished;
 static volatile LONG copy_profile, copy_profile_peak;
 static volatile LONG64 copy_profile_first, copy_profile_ticks;
+static volatile LONG64 copy_queue_ticks, copy_item_ticks;
+static volatile LONG copy_queue_count, copy_item_count;
+static _Thread_local DWORD profiled_payloads;
 static _Thread_local struct {
     wchar_t root[MAX_PATH];
     IO_DEVICE device;
@@ -809,14 +812,158 @@ static HRESULT WINAPI account_copy(PCWSTR source, PCWSTR destination, COPYFILE2_
     result = native_copy(source, destination, parameters);
     last = GetLastError();
     QueryPerformanceCounter(&now);
-    if (profile)
+    if (profile) {
+        ++profiled_payloads;
         InterlockedAdd64(&copy_profile_ticks, now.QuadPart - start.QuadPart);
+    }
     InterlockedExchange64(&copy_finished, now.QuadPart);
     io_budget_release(&permit);
     InterlockedDecrement(&copy_active);
     InterlockedIncrement(&copy_accounted);
     SetLastError(last);
     return result;
+}
+
+typedef HRESULT (*COPY_QUEUE_INIT)(void *, HWND, void *, const void *, BOOLEAN, DWORD);
+typedef HRESULT (*COPY_ITEM_RETRY)(void *, void *, void *, IShellItem **, void **);
+static COPY_QUEUE_INIT stock_queue_init;
+static COPY_ITEM_RETRY stock_item_retry;
+
+static HRESULT profile_queue_init(void *tree, HWND owner, void *properties, const void *pending,
+                                  BOOLEAN flag, DWORD attributes)
+{
+    LARGE_INTEGER start, end;
+    if (!ReadAcquire(&copy_profile) || GetCurrentThreadId() == copy_ui_thread)
+        return stock_queue_init(tree, owner, properties, pending, flag, attributes);
+    DWORD last_error = GetLastError();
+    QueryPerformanceCounter(&start);
+    SetLastError(last_error);
+    HRESULT hr = stock_queue_init(tree, owner, properties, pending, flag, attributes);
+    last_error = GetLastError();
+    QueryPerformanceCounter(&end);
+    InterlockedAdd64(&copy_queue_ticks, end.QuadPart - start.QuadPart);
+    InterlockedIncrement(&copy_queue_count);
+    SetLastError(last_error);
+    return hr;
+}
+
+static HRESULT profile_item_retry(void *operation, void *destination, void *context,
+                                  IShellItem **item, void **resources)
+{
+    LARGE_INTEGER start, end;
+    DWORD payloads = profiled_payloads;
+    if (!ReadAcquire(&copy_profile) || GetCurrentThreadId() == copy_ui_thread)
+        return stock_item_retry(operation, destination, context, item, resources);
+    DWORD last_error = GetLastError();
+    QueryPerformanceCounter(&start);
+    SetLastError(last_error);
+    HRESULT hr = stock_item_retry(operation, destination, context, item, resources);
+    last_error = GetLastError();
+    if (payloads != profiled_payloads) {
+        QueryPerformanceCounter(&end);
+        InterlockedAdd64(&copy_item_ticks, end.QuadPart - start.QuadPart);
+        InterlockedIncrement(&copy_item_count);
+    }
+    SetLastError(last_error);
+    return hr;
+}
+
+typedef struct {
+    DWORD call_rva, target_rva;
+    BYTE *call;
+    int32_t operand;
+} COPY_PROFILE_SITE;
+
+static COPY_PROFILE_SITE copy_profile_sites[] = {
+    { .call_rva = 0x1c985f, .target_rva = 0x1caa9c },
+    { .call_rva = 0x098e4f, .target_rva = 0x3492ec }
+};
+
+static DWORD write_copy_profile_site(BYTE *call, int32_t operand)
+{
+    DWORD old, ignore;
+    if (!VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old))
+        return GetLastError();
+    InterlockedExchange((volatile LONG *)(call + 1), operand);
+    BOOL flushed = FlushInstructionCache(GetCurrentProcess(), call, 5);
+    BOOL restored = VirtualProtect(call, 5, old, &ignore);
+    return flushed && restored ? ERROR_SUCCESS : ERROR_INVALID_STATE;
+}
+
+static DWORD remove_copy_profile_sites(void)
+{
+    DWORD result = ERROR_SUCCESS;
+    for (unsigned i = 0; i < ARRAYSIZE(copy_profile_sites); ++i) {
+        COPY_PROFILE_SITE *site = &copy_profile_sites[i];
+        int32_t current, original_operand = (int32_t)site->target_rva - (int32_t)(site->call_rva + 5);
+        if (!site->call)
+            continue;
+        memcpy(&current, site->call + 1, sizeof(current));
+        DWORD error = ERROR_REVISION_MISMATCH;
+        if (site->call[0] == 0xe8 && current == original_operand)
+            error = ERROR_SUCCESS;
+        else if (site->call[0] == 0xe8 && current == site->operand)
+            error = write_copy_profile_site(site->call, original_operand);
+        if (!error)
+            site->call = NULL;
+        else if (!result)
+            result = error;
+    }
+    return result;
+}
+
+static DWORD install_copy_profile_sites(void)
+{
+    static const BYTE jump[] = {0xff, 0x25, 0, 0, 0, 0};
+    BYTE *image = copy_call - COPY_CALL;
+    const uintptr_t hooks[] = {(uintptr_t)profile_queue_init, (uintptr_t)profile_item_retry};
+    MEM_ADDRESS_REQUIREMENTS range = {0};
+    MEM_EXTENDED_PARAMETER parameter = {0};
+    DWORD old;
+    for (unsigned i = 0; i < ARRAYSIZE(copy_profile_sites); ++i) {
+        COPY_PROFILE_SITE *site = &copy_profile_sites[i];
+        BYTE *call = image + site->call_rva;
+        int32_t current;
+        memcpy(&current, call + 1, sizeof(current));
+        if (call[0] != 0xe8 || current != (int32_t)site->target_rva - (int32_t)(site->call_rva + 5))
+            return ERROR_REVISION_MISMATCH;
+    }
+    range.LowestStartingAddress = (void *)(((uintptr_t)image + 0x3492ec - INT32_MAX + 0xffff) & ~(uintptr_t)0xffff);
+    range.HighestEndingAddress = (void *)((((uintptr_t)image + 0x098e54 + INT32_MAX) & ~(uintptr_t)0xffff) - 1);
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &range;
+    BYTE *page = VirtualAlloc2(GetCurrentProcess(), NULL, 4096, MEM_COMMIT | MEM_RESERVE,
+                               PAGE_READWRITE, &parameter, 1);
+    if (!page)
+        return GetLastError();
+    for (unsigned i = 0; i < ARRAYSIZE(copy_profile_sites); ++i) {
+        BYTE *entry = page + 64 * i, *stock = entry + 32;
+        int32_t relative = (int32_t)((intptr_t)(image + copy_profile_sites[i].target_rva) -
+                                     (intptr_t)(stock + 5));
+        memcpy(entry, jump, sizeof(jump));
+        memcpy(entry + sizeof(jump), &hooks[i], sizeof(hooks[i]));
+        stock[0] = 0xe9;
+        memcpy(stock + 1, &relative, sizeof(relative));
+    }
+    if (!VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), page, 4096)) {
+        DWORD error = GetLastError();
+        VirtualFree(page, 0, MEM_RELEASE);
+        return error;
+    }
+    stock_queue_init = (COPY_QUEUE_INIT)(page + 32);
+    stock_item_retry = (COPY_ITEM_RETRY)(page + 96);
+    for (unsigned i = 0; i < ARRAYSIZE(copy_profile_sites); ++i) {
+        COPY_PROFILE_SITE *site = &copy_profile_sites[i];
+        site->call = image + site->call_rva;
+        site->operand = (int32_t)((intptr_t)(page + 64 * i) - (intptr_t)(site->call + 5));
+        DWORD error = write_copy_profile_site(site->call, site->operand);
+        if (error) {
+            remove_copy_profile_sites();
+            return error;
+        }
+    }
+    return ERROR_SUCCESS;
 }
 
 static DWORD write_copy_operand(int32_t value)
@@ -836,13 +983,15 @@ static DWORD remove_copy_accounting(void)
     int32_t current, stock_operand;
     InterlockedExchange(&copy_enabled, FALSE);
     InterlockedExchange(&copy_profile, FALSE);
+    DWORD profile_error = remove_copy_profile_sites();
     if (!memcmp(copy_call, copy_code, sizeof(copy_code)))
-        return ERROR_SUCCESS;
+        return profile_error;
     memcpy(&current, copy_call + 3, sizeof(current));
     if (memcmp(copy_call, copy_code, 3) || current != copy_operand)
         return ERROR_REVISION_MISMATCH;
     memcpy(&stock_operand, copy_code + 3, sizeof(stock_operand));
-    return write_copy_operand(stock_operand);
+    DWORD error = write_copy_operand(stock_operand);
+    return error ? error : profile_error;
 }
 
 static DWORD install_copy_accounting(HWND window)
@@ -1137,6 +1286,10 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                     InterlockedExchange(&copy_profile_peak, 0);
                     InterlockedExchange64(&copy_profile_first, 0);
                     InterlockedExchange64(&copy_profile_ticks, 0);
+                    InterlockedExchange64(&copy_queue_ticks, 0);
+                    InterlockedExchange64(&copy_item_ticks, 0);
+                    InterlockedExchange(&copy_queue_count, 0);
+                    InterlockedExchange(&copy_item_count, 0);
                     InterlockedExchange(&copy_profile, TRUE);
                     result = ERROR_SUCCESS;
                 }
@@ -1150,6 +1303,21 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == copy_window && message->lParam == 40) {
                 SetPropW(message->hwnd, L"stdio.lab.copy-profile-peak",
                          (HANDLE)((UINT_PTR)ReadAcquire(&copy_profile_peak) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 41) {
+                DWORD result = install_copy_profile_sites();
+                SetPropW(message->hwnd, L"stdio.lab.copy-phase-install", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 42) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-queue-ticks",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&copy_queue_ticks) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 43) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-item-ticks",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&copy_item_ticks) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 44) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-queue-count",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_queue_count) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 45) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-item-count",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_item_count) + 1));
             }
         }
     }
