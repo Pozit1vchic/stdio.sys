@@ -753,6 +753,8 @@ static HWND copy_window;
 static DWORD copy_ui_thread;
 static volatile LONG copy_enabled, copy_accounted, copy_active;
 static volatile LONG64 copy_finished;
+static volatile LONG copy_profile, copy_profile_peak;
+static volatile LONG64 copy_profile_first, copy_profile_ticks;
 static _Thread_local struct {
     wchar_t root[MAX_PATH];
     IO_DEVICE device;
@@ -783,6 +785,9 @@ static HRESULT WINAPI account_copy(PCWSTR source, PCWSTR destination, COPYFILE2_
     IO_DEVICE device;
     IO_PERMIT permit;
     HRESULT result;
+    LARGE_INTEGER start = {0}, now;
+    BOOL profile;
+    LONG active;
     DWORD last = GetLastError();
     if (!ReadAcquire(&copy_enabled) || GetCurrentThreadId() == copy_ui_thread || !source || !destination ||
         !copy_fixture_device(source, destination, &device)) {
@@ -790,12 +795,22 @@ static HRESULT WINAPI account_copy(PCWSTR source, PCWSTR destination, COPYFILE2_
         return native_copy(source, destination, parameters);
     }
     io_budget_account_native(&permit, device, device);
-    InterlockedIncrement(&copy_active);
+    active = InterlockedIncrement(&copy_active);
+    profile = ReadAcquire(&copy_profile);
+    if (profile) {
+        LONG peak = ReadAcquire(&copy_profile_peak);
+        while (peak < active &&
+               InterlockedCompareExchange(&copy_profile_peak, active, peak) != peak)
+            peak = ReadAcquire(&copy_profile_peak);
+        QueryPerformanceCounter(&start);
+        InterlockedCompareExchange64(&copy_profile_first, start.QuadPart, 0);
+    }
     SetLastError(last);
     result = native_copy(source, destination, parameters);
     last = GetLastError();
-    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+    if (profile)
+        InterlockedAdd64(&copy_profile_ticks, now.QuadPart - start.QuadPart);
     InterlockedExchange64(&copy_finished, now.QuadPart);
     io_budget_release(&permit);
     InterlockedDecrement(&copy_active);
@@ -820,6 +835,7 @@ static DWORD remove_copy_accounting(void)
 {
     int32_t current, stock_operand;
     InterlockedExchange(&copy_enabled, FALSE);
+    InterlockedExchange(&copy_profile, FALSE);
     if (!memcmp(copy_call, copy_code, sizeof(copy_code)))
         return ERROR_SUCCESS;
     memcpy(&current, copy_call + 3, sizeof(current));
@@ -1115,6 +1131,25 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 36) {
                 SetPropW(message->hwnd, L"stdio.lab.index-lookup-us",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_lookup_us) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 37) {
+                DWORD result = ERROR_BUSY;
+                if (!ReadAcquire(&copy_active)) {
+                    InterlockedExchange(&copy_profile_peak, 0);
+                    InterlockedExchange64(&copy_profile_first, 0);
+                    InterlockedExchange64(&copy_profile_ticks, 0);
+                    InterlockedExchange(&copy_profile, TRUE);
+                    result = ERROR_SUCCESS;
+                }
+                SetPropW(message->hwnd, L"stdio.lab.copy-profile-reset", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 38) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-profile-first",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&copy_profile_first) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 39) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-profile-ticks",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&copy_profile_ticks) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 40) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-profile-peak",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_profile_peak) + 1));
             }
         }
     }

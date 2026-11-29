@@ -1,11 +1,13 @@
 param(
     [Parameter(Mandatory = $true)][string]$BuildDirectory,
+    [string]$SourceBuildDirectory,
     [ValidateRange(1, 4096)][int]$FileCount = 256,
     [ValidateRange(1, 20)][int]$Rounds = 5,
     [switch]$Recycle,
     [switch]$ClipboardVerbs,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
+    [switch]$ProfileCopyPhases,
     [string]$LabCopyDll,
     [ValidateSet('Both', 'Copy', 'Move')][string]$Operation = 'Both'
 )
@@ -17,6 +19,12 @@ if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies t
 if ($Recycle -and !$PSBoundParameters.ContainsKey('FileCount')) { $FileCount = 1 }
 if ($FlatSelection -and (!$ClipboardVerbs -or $Operation -ne 'Copy')) {
     throw 'Flat selection requires clipboard copy.'
+}
+if ($ProfileCopyPhases -and (!$LabCopyDll -or !$FlatSelection)) {
+    throw 'Copy phase profiling requires the lab DLL and a flat clipboard selection.'
+}
+if ($SourceBuildDirectory -and (!$FlatSelection -or $LabCopyDll)) {
+    throw 'Separate source and destination roots require a flat native clipboard copy.'
 }
 if ($CheckCollision -and ($Recycle -or $ClipboardVerbs -or $Operation -ne 'Both')) {
     throw 'The collision control uses clipboard copy and paste.'
@@ -149,7 +157,10 @@ function Wait-CopyAccounting([long]$Before, [int]$Minimum) {
 }
 
 $parent = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
-$root = Join-Path $parent ('stdio-transfer-' + [guid]::NewGuid().ToString('N'))
+$fixtureName = 'stdio-transfer-' + [guid]::NewGuid().ToString('N')
+$root = Join-Path $parent $fixtureName
+$sourceParent = if ($SourceBuildDirectory) { (Resolve-Path -LiteralPath $SourceBuildDirectory).ProviderPath } else { $parent }
+$sourceRoot = Join-Path $sourceParent $fixtureName
 $target = Join-Path $root 'destination'
 $recycleName = 'stdio-recycle-' + [guid]::NewGuid().ToString('N')
 $recyclePath = Join-Path $target $recycleName
@@ -341,7 +352,7 @@ try {
             if ($labReady) {
                 $before = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21, 'stdio.lab.copy-accounted')
             }
-            $source = Join-Path $root "$transfer-$round"
+            $source = Join-Path $sourceRoot "$transfer-$round"
             $output = Join-Path $target "$transfer-$round"
             [void][IO.Directory]::CreateDirectory($source)
             $pasteFolder = $destination
@@ -364,7 +375,10 @@ try {
                     [TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
                     throw 'The clipboard changed outside the test.'
                 }
-                $sourceFolder = $view.Document.Folder.ParentFolder
+                $sourceFolder = if ($SourceBuildDirectory) {
+                    $shell.NameSpace($sourceRoot)
+                } else { $view.Document.Folder.ParentFolder }
+                if (!$sourceFolder) { throw 'The test source folder did not resolve in Explorer.' }
                 $item = $sourceFolder.ParseName([IO.Path]::GetFileName($source))
                 $verb = if ($transfer -eq 'Copy') { 'copy' } else { 'cut' }
                 if ($FlatSelection) {
@@ -375,8 +389,14 @@ try {
             }
             $explorer.Refresh()
             $cpu = $explorer.TotalProcessorTime.TotalMilliseconds
+            if ($ProfileCopyPhases) {
+                $reset = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 37,
+                    'stdio.lab.copy-profile-reset')
+                if ($reset) { throw "The copy profiler could not reset, Win32 error $reset." }
+            }
             $started = [DateTime]::UtcNow
             $watch = [Diagnostics.Stopwatch]::StartNew()
+            $submittedTick = [Diagnostics.Stopwatch]::GetTimestamp()
             if ($clipboard) {
                 if ([TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
                     throw 'The clipboard changed before paste.'
@@ -423,7 +443,7 @@ try {
             }
             $accounted = Wait-CopyAccounting $before $FileCount
             if ($labReady -and $accounted -ne $FileCount) { throw "Expected $FileCount native copies, saw $accounted." }
-            [pscustomobject]@{
+            $result = [pscustomobject]@{
                 Operation = $transfer
                 EntryPoint = $(if ($clipboard) { 'ClipboardVerbs' } else { 'FolderAutomation' })
                 FlatSelection = [bool]$FlatSelection
@@ -442,6 +462,27 @@ try {
                 PrivateBytes = $explorer.PrivateMemorySize64
                 AccountedNativeCalls = $accounted
             }
+            if ($ProfileCopyPhases) {
+                $first = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 38,
+                    'stdio.lab.copy-profile-first')
+                $last = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 26,
+                    'stdio.lab.copy-finished')
+                $sum = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 39,
+                    'stdio.lab.copy-profile-ticks')
+                $peak = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 40,
+                    'stdio.lab.copy-profile-peak')
+                if (!$peak -or $first -lt $submittedTick -or $last -lt $first -or $sum -le 0) {
+                    throw 'Explorer returned invalid copy phase counters.'
+                }
+                $msPerTick = 1000 / [double][Diagnostics.Stopwatch]::Frequency
+                $result | Add-Member -NotePropertyMembers @{
+                    PasteToFirstCopyMs = [Math]::Round(($first - $submittedTick) * $msPerTick, 2)
+                    CopyCallWindowMs = [Math]::Round(($last - $first) * $msPerTick, 2)
+                    TotalCopyCallMs = [Math]::Round($sum * $msPerTick, 2)
+                    PeakConcurrentCopyCalls = $peak
+                }
+            }
+            $result
         }
         [array]::Reverse($operations)
     }
@@ -476,9 +517,11 @@ try {
             Write-Verbose "Isolated Explorer still has the lab image mapped: $labPath"
         }
     }
-    if ([IO.Directory]::Exists($root)) {
-        $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
-        if ([IO.Path]::GetDirectoryName($resolved) -ne $parent -or
+    foreach ($fixtureRoot in @($root, $sourceRoot) | Select-Object -Unique) {
+        if (![IO.Directory]::Exists($fixtureRoot)) { continue }
+        $resolved = (Resolve-Path -LiteralPath $fixtureRoot).ProviderPath
+        $fixtureParent = if ($fixtureRoot -eq $root) { $parent } else { $sourceParent }
+        if ([IO.Path]::GetDirectoryName($resolved) -ne $fixtureParent -or
             ([IO.File]::GetAttributes($resolved) -band [IO.FileAttributes]::ReparsePoint)) {
             throw "Unexpected fixture location: $resolved"
         }

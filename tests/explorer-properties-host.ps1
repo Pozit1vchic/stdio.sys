@@ -11,6 +11,8 @@ param(
     [switch]$ConcurrentCopy,
     [switch]$LabWalkBudget,
     [switch]$LabAdaptiveWalkBudget,
+    [ValidateRange(1, 64)][int]$ConcurrentCopyMiB = 32,
+    [ValidateRange(7, 120)][int]$ConcurrentTimeoutSeconds = 7,
     [ValidateRange(0, 16)][int]$Depth = 0,
     [ValidateRange(1, 50000)][int]$FileCount = 1
 )
@@ -38,13 +40,14 @@ if (($Junction -and $DeniedDirectory) -or
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 
-function Wait-For([scriptblock]$Read, [string]$ErrorMessage, [int]$PollMilliseconds = 50) {
+function Wait-For([scriptblock]$Read, [string]$ErrorMessage, [int]$PollMilliseconds = 50,
+                  [int]$TimeoutSeconds = 7) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
         $value = & $Read
         if ($value) { return $value }
         Start-Sleep -Milliseconds $PollMilliseconds
-    } while ($watch.ElapsedMilliseconds -lt 7000)
+    } while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds)
     throw $ErrorMessage
 }
 
@@ -112,7 +115,7 @@ try {
         $copyOutput = Join-Path $copyTarget 'copy-source'
         [void][IO.Directory]::CreateDirectory($copySource)
         [void][IO.Directory]::CreateDirectory($copyTarget)
-        $copyBytes = [byte[]]::new(32MB)
+        $copyBytes = [byte[]]::new($ConcurrentCopyMiB * 1MB)
         [Random]::new(2417).NextBytes($copyBytes)
         $copyNames = @(1..12 | ForEach-Object { "copy-$_.bin" })
         foreach ($filename in $copyNames) {
@@ -252,6 +255,7 @@ try {
         } 'The native window did not display a partial result.' 10
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 10, 'stdio.lab.resumed')
     }
+    $fieldsTimeout = if ($ConcurrentCopy) { $ConcurrentTimeoutSeconds } else { 7 }
     $fields = Wait-For {
         $values = @{}
         foreach ($element in $dialog.FindAll('Descendants', $any)) {
@@ -264,13 +268,13 @@ try {
             (Read-ByteCount $values['13064']) -eq $expectedBytes -and
             (Read-ByteCount $values['13106']) -eq $expectedBytes -and
             (Test-ContainsFiles $values['13087'] $FileCount $expectedFolders)) { $values }
-    } "Explorer did not publish the expected totals for $FileCount files." 10
+    } "Explorer did not publish the expected totals for $FileCount files." 10 $fieldsTimeout
     $fieldsTick = [Diagnostics.Stopwatch]::GetTimestamp()
     $elapsed = $watch.Elapsed.TotalMilliseconds
     if ($ConcurrentCopy) {
         [void](Wait-For {
             [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 21, 'stdio.lab.copy-accounted') -eq $copyNames.Count
-        } 'Explorer did not account for all copies.' 10)
+        } 'Explorer did not account for all copies.' 10 $ConcurrentTimeoutSeconds)
         $copyEnd = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 26, 'stdio.lab.copy-finished')
         $copyElapsed = [Math]::Round(($copyEnd - $copyStartTick) * 1000 / [Diagnostics.Stopwatch]::Frequency, 2)
         $yields = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 24, 'stdio.lab.walk-yields')
