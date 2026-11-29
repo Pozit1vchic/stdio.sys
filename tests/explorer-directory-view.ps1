@@ -121,16 +121,26 @@ $unicodeName = 'fixture-00000 - ' + [char]0x041B + [char]0x0435 + [char]0x0441 +
 
 function Open-SearchBox {
     $view.Navigate2($target)
-    $box = Wait-TestValue {
-        if ($view.Busy -or $view.Document.Folder.Self.Path -ne $target) { return }
-        $ui = [Windows.Automation.AutomationElement]::FromHandle($window)
-        $group = $ui.FindFirst($scope, $statusGroup)
-        if (!$group) { return }
-        $value = $group.FindFirst($scope, $statusValue)
-        if ($value -and ($value.Current.Name -replace '[^0-9]', '') -eq [string]$directoryCount) {
-            $ui.FindFirst($scope, $searchEdit)
-        }
-    } 'Explorer did not finish opening the search fixture.'
+    $observed = @{}
+    try {
+        $box = Wait-TestValue {
+            $observed.Path = $view.Document.Folder.Self.Path
+            if ($view.Busy -or $observed.Path -ne $target) { return }
+            $ui = [Windows.Automation.AutomationElement]::FromHandle($window)
+            $box = $ui.FindFirst($scope, $searchEdit)
+            if (!$box) { return }
+            $group = $ui.FindFirst($scope, $statusGroup)
+            $value = if ($group) { $group.FindFirst($scope, $statusValue) }
+            $observed.Count = if ($value) { $value.Current.Name }
+            if ($observed.Count -and ($observed.Count -replace '[^0-9]', '') -eq [string]$directoryCount) {
+                return $box
+            }
+            $observed.FolderItems = $view.Document.Folder.Items().Count
+            if ($observed.FolderItems -eq $directoryCount -and $ui.FindFirst($scope, $listPane)) { return $box }
+        } 'Explorer did not finish opening the search fixture.'
+    } catch {
+        throw "$($_.Exception.Message) Path '$($observed.Path)', expected '$target'. Status '$($observed.Count)', folder count '$($observed.FolderItems)', expected $directoryCount items."
+    }
     $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
 }
 
@@ -256,7 +266,15 @@ try {
         if ($CompareSearchIndex -and !$indexReady) {
             $explorer.Refresh()
             $searchImage = $explorer.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
-            if (!$searchImage) { throw 'The stock search module is not loaded.' }
+            if (!$searchImage) {
+                $searchValue.SetValue(('System.FileName:="{0}"' -f $originalName))
+                $searchImage = Wait-TestValue {
+                    if (!([string]$view.LocationName).Contains($originalName)) { return }
+                    $explorer.Refresh()
+                    $explorer.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
+                } 'The stock search did not initialize the search module.'
+                $searchValue = Open-SearchBox
+            }
             $indexCall = [IntPtr]::Add($searchImage.BaseAddress, 0x19e8f)
             $originalIndexCall = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $indexCall, 5))
             $install = [ExplorerProcessProbe]::LabCommandWithPath($window, $owner, $labPath, 30,
@@ -323,9 +341,11 @@ try {
                 }
                 if ($null -eq $sample.First) { return }
                 $group = $ui.FindFirst($scope, $statusGroup)
-                if (!$group) { return }
-                $value = $group.FindFirst($scope, $statusValue)
+                $value = if ($group) { $group.FindFirst($scope, $statusValue) }
                 if ($value -and ($value.Current.Name -replace '[^0-9]', '') -eq [string]$expectedCount) {
+                    return $clock.Elapsed.TotalMilliseconds
+                }
+                if ($Search -and !$value -and $view.Document.Folder.Items().Count -eq $expectedCount) {
                     return $clock.Elapsed.TotalMilliseconds
                 }
             } catch [Windows.Automation.ElementNotAvailableException] {
