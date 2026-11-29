@@ -234,7 +234,11 @@ static BYTE *search_shell;
 static int32_t search_notify_operand, search_timer_operand;
 static DWORD search_thread;
 static volatile LONG search_timer_delay, search_timer_hits;
-static _Thread_local BOOL exact_search;
+static _Thread_local UINT search_notify_delay;
+static ULONGLONG search_previous_edit;
+static BOOL search_previous_complete;
+static volatile LONG search_adaptive;
+static volatile LONG search_timer_last;
 static volatile LONG grep_generation;
 
 typedef struct {
@@ -513,12 +517,27 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
 
 static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD flags)
 {
-    BOOL previous = exact_search;
+    UINT previous_delay = search_notify_delay;
+    BOOL user_edit = GetCurrentThreadId() == search_thread && flags == 1;
+    BOOL complete = user_edit && exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped);
     HRESULT result;
-    exact_search = ReadAcquire(&search_timer_delay) && GetCurrentThreadId() == search_thread &&
-                   flags == 1 && exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped);
-    if (ReadAcquire(&grep_enabled) && GetCurrentThreadId() == search_thread && flags == 1) {
-        PCWSTR input = exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped) ? text : L"";
+    search_notify_delay = complete ? (UINT)ReadAcquire(&search_timer_delay) : 0;
+    if (user_edit && ReadAcquire(&search_adaptive)) {
+        ULONGLONG now = GetTickCount64();
+        ULONGLONG gap = search_previous_edit ? now - search_previous_edit : MAXULONGLONG;
+        if (complete) {
+            if (gap < 150)
+                search_notify_delay = 100;
+            else if (search_previous_edit && !search_previous_complete && gap <= 400)
+                search_notify_delay = 10;
+            else
+                search_notify_delay = 50;
+        }
+        search_previous_edit = now;
+        search_previous_complete = complete;
+    }
+    if (ReadAcquire(&grep_enabled) && user_edit) {
+        PCWSTR input = complete ? text : L"";
         AcquireSRWLockExclusive(&grep_query_lock);
         if (grep_query_generation != ReadAcquire(&grep_generation) || wcscmp(grep_query, input)) {
             wcscpy_s(grep_query, ARRAYSIZE(grep_query), input);
@@ -527,18 +546,20 @@ static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD fla
         ReleaseSRWLockExclusive(&grep_query_lock);
     }
     result = stock_search_notify(view, text, stripped, flags);
-    exact_search = previous;
+    search_notify_delay = previous_delay;
     return result;
 }
 
 static UINT_PTR WINAPI search_timer(HWND window, UINT_PTR id, UINT delay, TIMERPROC callback)
 {
     UINT accelerated = 0;
-    if (exact_search && id == 5 && delay == 500 && !callback && GetAncestor(window, GA_ROOT) == search_window)
-        accelerated = (UINT)ReadAcquire(&search_timer_delay);
+    if (search_notify_delay && id == 5 && delay == 500 && !callback && GetAncestor(window, GA_ROOT) == search_window)
+        accelerated = search_notify_delay;
     UINT_PTR timer = stock_search_timer(window, id, accelerated ? accelerated : delay, callback);
-    if (accelerated && timer)
+    if (accelerated && timer) {
+        InterlockedExchange(&search_timer_last, (LONG)accelerated);
         InterlockedIncrement(&search_timer_hits);
+    }
     return timer;
 }
 
@@ -636,6 +657,7 @@ static DWORD remove_search_timer(void)
     BYTE *notify = search_shell + SEARCH_NOTIFY_CALL, *timer = search_shell + SEARCH_TIMER_CALL;
     int32_t current_notify, current_timer, original_notify, original_timer;
     InterlockedExchange(&search_timer_delay, 0);
+    InterlockedExchange(&search_adaptive, FALSE);
     if (!memcmp(notify, search_notify_code, sizeof(search_notify_code)) &&
         !memcmp(timer, search_timer_code, sizeof(search_timer_code)))
         return ERROR_SUCCESS;
@@ -1223,13 +1245,21 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 DWORD result = install_search_timer(message->hwnd);
                 SetPropW(message->hwnd, L"stdio.lab.search-install", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window &&
-                       (message->lParam == 16 || message->lParam == 17 || message->lParam == 29)) {
+                       (message->lParam == 16 || message->lParam == 17 || message->lParam == 29 ||
+                        message->lParam == 49)) {
                 InterlockedExchange(&search_timer_delay, message->lParam == 16 ? 100 :
                                                          message->lParam == 29 ? 10 : 0);
+                search_previous_edit = 0;
+                search_previous_complete = FALSE;
+                InterlockedExchange(&search_timer_last, 0);
+                InterlockedExchange(&search_adaptive, message->lParam == 49);
                 SetPropW(message->hwnd, L"stdio.lab.search-mode", (HANDLE)(UINT_PTR)1);
             } else if (message->hwnd == search_window && message->lParam == 18) {
                 SetPropW(message->hwnd, L"stdio.lab.search-hits",
                          (HANDLE)((UINT_PTR)ReadAcquire(&search_timer_hits) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 50) {
+                SetPropW(message->hwnd, L"stdio.lab.search-delay",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&search_timer_last) + 1));
             } else if (message->hwnd == search_window && message->lParam == 19) {
                 DWORD result = remove_search_timer();
                 SetPropW(message->hwnd, L"stdio.lab.search-remove", (HANDLE)((UINT_PTR)result + 1));

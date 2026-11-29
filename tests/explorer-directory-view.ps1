@@ -8,6 +8,8 @@ param(
     [string]$LabSearchDll,
     [switch]$CheckSearchFallback,
     [switch]$CompareShortTimer,
+    [switch]$CompareAdaptiveTimer,
+    [switch]$CheckAdaptiveCompletion,
     [switch]$CheckSearchReplacement,
     [switch]$CompareSearchIndex,
     [switch]$CheckIndexDirectoryFallback,
@@ -17,6 +19,15 @@ param(
 
 # Run with Windows PowerShell -STA from an interactive desktop.
 $ErrorActionPreference = 'Stop'
+if ($CompareAdaptiveTimer) {
+    if ($CompareShortTimer -or !$CompareSearchIndex) {
+        throw 'The adaptive timer comparison requires the index and compares against 100 ms.'
+    }
+    $CompareShortTimer = $true
+}
+if ($CheckAdaptiveCompletion -and (!$CompareAdaptiveTimer -or $CheckSearchReplacement)) {
+    throw 'Completion testing requires adaptive timer comparison without query replacement.'
+}
 if ($SearchRename) { $Search = $true }
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
 if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $CheckSearchFallback)) {
@@ -306,7 +317,7 @@ try {
                 $indexBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits')
             }
             $command = if ($CompareShortTimer) {
-                if ($active) { 29 } else { 16 }
+                if ($active -and $CompareAdaptiveTimer) { 49 } elseif ($active) { 29 } else { 16 }
             } elseif ($active) { 16 } else { 17 }
             [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $command, 'stdio.lab.search-mode')
             $hitsBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 18, 'stdio.lab.search-hits')
@@ -315,7 +326,15 @@ try {
         $cpuStart = $explorer.TotalProcessorTime.TotalMilliseconds
         $ioStart = [ExplorerViewOwner]::ReadIo($explorer.Handle)
         $editGap = $null
-        if ($CheckSearchReplacement) {
+        if ($CheckAdaptiveCompletion) {
+            $typing = [Diagnostics.Stopwatch]::StartNew()
+            $searchValue.SetValue($searchText.Substring(0, $searchText.Length - 1))
+            Start-Sleep -Milliseconds 220
+            $searchValue = (Wait-TestValue {
+                [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $searchEdit)
+            }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+            $editGap = [Math]::Round($typing.Elapsed.TotalMilliseconds, 2)
+        } elseif ($CheckSearchReplacement) {
             $earlierName = if ($locationNeedle -eq $originalName) { $unicodeName } else { $originalName }
             $earlierItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $earlierName
             $typing = [Diagnostics.Stopwatch]::StartNew()
@@ -395,11 +414,19 @@ try {
             }
             $result | Add-Member -NotePropertyMembers @{
                 SearchTimerMode = $(if ($CompareShortTimer) {
-                    if ($active) { '10ms' } else { '100ms' }
+                    if ($active -and $CompareAdaptiveTimer) { 'Adaptive' }
+                    elseif ($active) { '10ms' } else { '100ms' }
                 } elseif ($active) { 'Adjusted' } else { 'PassThrough' })
                 SearchTimerAdjustments = $hits
                 SearchQuery = $searchText
                 EarlierQueryGapMs = $editGap
+            }
+            if ($CompareAdaptiveTimer) {
+                $delay = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 50, 'stdio.lab.search-delay')
+                if ($delay -notin 10,50,100 -or (!$active -and $delay -ne 100)) {
+                    throw "Unexpected negotiated search timer delay: $delay."
+                }
+                $result | Add-Member -NotePropertyName TimerLastDelayMs -NotePropertyValue $delay
             }
         }
         if ($indexReady) {
