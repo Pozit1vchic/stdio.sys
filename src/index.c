@@ -1150,8 +1150,7 @@ static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
     return hr;
 }
 
-static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, BOOL flat_only,
-                                 IShellItemArray **items)
+static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellItemArray **items)
 {
     INDEX *index;
     PIDLIST_ABSOLUTE *ids = NULL;
@@ -1167,8 +1166,6 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, BOOL fla
     search->ready = !error;
     if (error || !index->watch_pending)
         return HRESULT_FROM_WIN32(error ? error : ERROR_RETRY);
-    if (flat_only && index->live)
-        return E_NOTIMPL;
     build_exact_names(index, index->files, index->file_count);
     if ((index->file_count || index->live) && !index->exact_names)
         return E_OUTOFMEMORY;
@@ -1269,7 +1266,7 @@ static BOOL required_exact_name(ICondition *condition, PCWSTR component, size_t 
 }
 
 HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
-                                   BOOL flat_only, IShellItemArray **items)
+                                   BOOL candidates_only, IShellItemArray **items)
 {
     PCWSTR component;
     WCHAR name[EXACT_NAME_LIMIT + 1];
@@ -1280,12 +1277,12 @@ HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICond
         return E_NOTIMPL;
     /* Explorer appends predicates to the crawl condition. The stock caller
        still evaluates the full condition on every candidate. */
-    if (flat_only ? !required_exact_name(condition, component, name_length) :
-                    !exact_name_leaf(condition, component, name_length))
+    if (candidates_only ? !required_exact_name(condition, component, name_length) :
+                          !exact_name_leaf(condition, component, name_length))
         return E_NOTIMPL;
     wmemcpy(name, component, name_length);
     name[name_length] = 0;
-    return search_exact_name(search, name, flat_only, items);
+    return search_exact_name(search, name, items);
 }
 
 DWORD index_console(const wchar_t *drive)

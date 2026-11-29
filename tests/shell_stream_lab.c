@@ -355,7 +355,65 @@ static HRESULT WINAPI indexed_clone(IEnumIDList *enumerator, IEnumIDList **out)
     return S_OK;
 }
 
-static IEnumIDList *index_candidates(PCIDLIST_ABSOLUTE root, IShellItemArray *items, LONG generation)
+static BOOL path_is_descendant(PCWSTR parent, PCWSTR path)
+{
+    size_t length = wcslen(parent);
+    return wcslen(path) > length && !wmemcmp(parent, path, length) &&
+           (parent[length - 1] == L'\\' || path[length] == L'\\');
+}
+
+static BOOL candidate_supported(PCWSTR path)
+{
+    DWORD attributes = GetFileAttributesW(path);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           !(attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                           FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE));
+}
+
+static BOOL add_index_candidate(INDEXED_ENUM *list, PIDLIST_ABSOLUTE folder, PCWSTR folder_path,
+                                IShellItem *item)
+{
+    PIDLIST_ABSOLUTE id = NULL, first = NULL;
+    PITEMID_CHILD child = NULL;
+    PWSTR path = NULL, first_path = NULL;
+    BOOL ok = FALSE;
+    if (FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)))
+        goto done;
+    if (!path_is_descendant(folder_path, path)) {
+        ok = TRUE;
+        goto done;
+    }
+    if (!candidate_supported(path) || FAILED(SHGetIDListFromObject((IUnknown *)item, &id)))
+        goto done;
+    PCUIDLIST_RELATIVE relative = ILFindChild(folder, id);
+    if (!relative || !relative->mkid.cb || !(child = ILCloneFirst(relative)))
+        goto done;
+    for (UINT i = 0; i < list->count; ++i) {
+        if (ILIsEqual(list->ids[i], child)) {
+            ok = TRUE;
+            goto done;
+        }
+    }
+    if (!ILIsParent(folder, id, TRUE)) {
+        first = ILCombine(folder, child);
+        if (!first || FAILED(SHGetNameFromIDList(first, SIGDN_FILESYSPATH, &first_path)) ||
+            !candidate_supported(first_path))
+            goto done;
+    }
+    list->ids[list->count++] = child;
+    child = NULL;
+    ok = TRUE;
+done:
+    CoTaskMemFree(first_path);
+    CoTaskMemFree(first);
+    CoTaskMemFree(child);
+    CoTaskMemFree(path);
+    CoTaskMemFree(id);
+    return ok;
+}
+
+static IEnumIDList *index_candidates(PIDLIST_ABSOLUTE folder, PCWSTR path, IShellItemArray *items,
+                                     LONG generation)
 {
     DWORD count = 0;
     INDEXED_ENUM *list;
@@ -364,24 +422,16 @@ static IEnumIDList *index_candidates(PCIDLIST_ABSOLUTE root, IShellItemArray *it
     list = allocate_indexed_enum(count);
     if (!list)
         return NULL;
+    list->count = 0;
     list->generation = generation;
     for (DWORD i = 0; i < count; ++i) {
-        PIDLIST_ABSOLUTE id = NULL;
         IShellItem *item = NULL;
-        PWSTR path = NULL;
+        BOOL ok = FALSE;
         if (SUCCEEDED(IShellItemArray_GetItemAt(items, i, &item))) {
-            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
-                DWORD attributes = GetFileAttributesW(path);
-                if (attributes != INVALID_FILE_ATTRIBUTES &&
-                    !(attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY)) &&
-                    SUCCEEDED(SHGetIDListFromObject((IUnknown *)item, &id)) && ILIsParent(root, id, TRUE))
-                    list->ids[i] = ILClone(ILFindLastID(id));
-            }
+            ok = add_index_candidate(list, folder, path, item);
             IShellItem_Release(item);
         }
-        CoTaskMemFree(path);
-        CoTaskMemFree(id);
-        if (!list->ids[i]) {
+        if (!ok) {
             indexed_release(&list->iface);
             return NULL;
         }
@@ -427,17 +477,18 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     if (generation == ReadAcquire(&grep_generation) && text[0] &&
         SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
         SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
-        SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) && !wcscmp(path, grep_root)) {
+        SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
+        (!wcscmp(path, grep_root) || path_is_descendant(grep_root, path))) {
         LARGE_INTEGER start, end;
         QueryPerformanceCounter(&start);
-        HRESULT result = grep_index ? S_OK : directory_search_open(path, &grep_index);
+        HRESULT result = grep_index ? S_OK : directory_search_open(grep_root, &grep_index);
         if (SUCCEEDED(result))
             result = directory_search_condition(grep_index, text, condition, TRUE, &items);
         QueryPerformanceCounter(&end);
         InterlockedExchange64(&grep_lookup_us, (end.QuadPart - start.QuadPart) * 1000000 /
                                                 grep_frequency.QuadPart);
         if (SUCCEEDED(result))
-            candidates = index_candidates(root, items, generation);
+            candidates = index_candidates(root, path, items, generation);
         if (candidates && ReadAcquire(&grep_generation) == generation && ReadAcquire(&grep_enabled)) {
             IEnumIDList_Release(*stock);
             *stock = candidates;

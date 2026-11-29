@@ -11,7 +11,8 @@ param(
     [switch]$CheckSearchReplacement,
     [switch]$CompareSearchIndex,
     [switch]$CheckIndexDirectoryFallback,
-    [switch]$CheckIndexRename
+    [switch]$CheckIndexRename,
+    [switch]$CheckIndexNested
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -33,6 +34,10 @@ if ($CheckIndexDirectoryFallback -and !$CompareSearchIndex) {
 }
 if ($CheckIndexRename -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallback -or $CheckSearchReplacement)) {
     throw 'The rename control requires an otherwise unmodified index comparison.'
+}
+if ($CheckIndexNested -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallback -or
+    $CheckIndexRename -or $CheckSearchReplacement)) {
+    throw 'The nested match requires an otherwise unmodified index comparison.'
 }
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
@@ -186,9 +191,27 @@ try {
         $directoryCount += $extraPaths.Count
     }
     if ($CheckIndexDirectoryFallback) {
-        $nested = Join-Path $target 'nested'
-        [void][IO.Directory]::CreateDirectory($nested)
+        $junction = Join-Path $target 'junction'
+        New-Item -ItemType Junction -Path $junction -Target $control | Out-Null
         $directoryCount++
+    }
+    if ($CheckIndexNested) {
+        $nested = Join-Path $target 'nested'
+        $deep = Join-Path $nested 'deep'
+        $unrelated = Join-Path $target 'unrelated'
+        [void][IO.Directory]::CreateDirectory($deep)
+        [void][IO.Directory]::CreateDirectory($unrelated)
+        $nestedFiles = @(
+            (Join-Path $deep $originalName)
+            (Join-Path $deep $unicodeName)
+            (Join-Path $unrelated ($originalName + '.bak'))
+        )
+        foreach ($path in $nestedFiles) { [IO.File]::WriteAllBytes($path, $data) }
+        for ($i = 0; $i -lt $FileCount; $i++) {
+            [IO.File]::WriteAllBytes((Join-Path $unrelated ('unrelated-{0:d5}.bin' -f $i)), $data)
+        }
+        $directoryCount += 2
+        $expectedCount = 2
     }
     if ($CheckSearchFallback) {
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 16, 'stdio.lab.search-mode')
@@ -360,7 +383,8 @@ try {
             $lookupUs = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 36, 'stdio.lab.index-lookup-us')
             $expectIndex = $indexActive -and !$CheckIndexDirectoryFallback
             if ((!$expectIndex -and $indexHits) -or ($expectIndex -and !$indexHits) -or
-                ($indexActive -and $CheckIndexDirectoryFallback -and $indexStatus -ne 2147500033)) {
+                ($expectIndex -and $CheckIndexNested -and $indexHits -ne 3) -or
+                ($indexActive -and $CheckIndexDirectoryFallback -and $indexStatus -ne 2147942450)) {
                 throw ('Unexpected stdio index hits ({0}); last lookup returned 0x{1:X8}.' -f $indexHits, $indexStatus)
             }
             $result | Add-Member -NotePropertyMembers @{
@@ -446,7 +470,18 @@ try {
     }
     if ($view) { $view.Quit() }
     if ([IO.Directory]::Exists($target)) {
-        if ($nested -and [IO.Directory]::Exists($nested)) { [IO.Directory]::Delete($nested) }
+        if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+        if ($nested) {
+            foreach ($path in $nestedFiles) { [IO.File]::Delete($path) }
+            if ([IO.Directory]::Exists($unrelated)) {
+                for ($i = 0; $i -lt $FileCount; $i++) {
+                    [IO.File]::Delete((Join-Path $unrelated ('unrelated-{0:d5}.bin' -f $i)))
+                }
+            }
+            foreach ($directory in @($deep, $nested, $unrelated)) {
+                if ($directory -and [IO.Directory]::Exists($directory)) { [IO.Directory]::Delete($directory) }
+            }
+        }
         foreach ($path in $extraPaths) { [IO.File]::Delete($path) }
         if ($SearchRename -or $CheckIndexRename) { [IO.File]::Delete((Join-Path $target $renamedName)) }
         for ($i = 0; $i -lt $FileCount; $i++) {
