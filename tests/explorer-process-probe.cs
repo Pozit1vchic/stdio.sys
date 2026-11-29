@@ -21,6 +21,23 @@ public static class ExplorerProcessProbe
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam,
         IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern ushort GlobalAddAtom(string value);
+    [DllImport("kernel32.dll")]
+    private static extern ushort GlobalDeleteAtom(ushort atom);
+
+    public static long LabCommandWithPath(IntPtr window, uint owner, string dll, int command,
+        string path, string reply)
+    {
+        ushort atom = GlobalAddAtom(path);
+        if (atom == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            return LabCommand(window, owner, dll, (atom << 16) | command, reply);
+        } finally {
+            GlobalDeleteAtom(atom);
+        }
+    }
 
     public static long LabCommand(IntPtr window, uint owner, string path, int command, string reply)
     {

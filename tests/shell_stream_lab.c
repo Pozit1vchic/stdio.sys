@@ -1,8 +1,11 @@
+#define COBJMACROS
 #include "folder_streams.h"
 #include "folder_walk_lab.h"
 #include "exact_name_query.h"
 #include "engine.h"
 #include "io_budget.h"
+#include "directory_search.h"
+#include <shlobj.h>
 #include <bcrypt.h>
 #include <stdint.h>
 #include <string.h>
@@ -232,6 +235,230 @@ static int32_t search_notify_operand, search_timer_operand;
 static DWORD search_thread;
 static volatile LONG search_timer_delay, search_timer_hits;
 static _Thread_local BOOL exact_search;
+static volatile LONG grep_generation;
+
+typedef struct {
+    IEnumIDList iface;
+    LONG refs;
+    LONG generation;
+    UINT count, position;
+    PITEMID_CHILD *ids;
+} INDEXED_ENUM;
+
+static HRESULT WINAPI indexed_query_interface(IEnumIDList *enumerator, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IEnumIDList))
+        return E_NOINTERFACE;
+    *out = enumerator;
+    IEnumIDList_AddRef(enumerator);
+    return S_OK;
+}
+
+static ULONG WINAPI indexed_add_ref(IEnumIDList *enumerator)
+{
+    return InterlockedIncrement(&((INDEXED_ENUM *)enumerator)->refs);
+}
+
+static ULONG WINAPI indexed_release(IEnumIDList *enumerator)
+{
+    INDEXED_ENUM *list = (INDEXED_ENUM *)enumerator;
+    LONG refs = InterlockedDecrement(&list->refs);
+    if (!refs) {
+        for (UINT i = 0; i < list->count; ++i)
+            CoTaskMemFree(list->ids[i]);
+        CoTaskMemFree(list);
+    }
+    return refs;
+}
+
+static HRESULT WINAPI indexed_next(IEnumIDList *enumerator, ULONG count, PITEMID_CHILD *out, ULONG *fetched)
+{
+    INDEXED_ENUM *list = (INDEXED_ENUM *)enumerator;
+    ULONG available = min(count, list->count - list->position);
+    if (!out || (!fetched && count != 1))
+        return E_POINTER;
+    if (fetched)
+        *fetched = 0;
+    if (list->generation != ReadAcquire(&grep_generation))
+        return S_FALSE;
+    for (ULONG i = 0; i < available; ++i) {
+        out[i] = ILClone(list->ids[list->position + i]);
+        if (!out[i]) {
+            while (i)
+                CoTaskMemFree(out[--i]);
+            return E_OUTOFMEMORY;
+        }
+    }
+    if (list->generation != ReadAcquire(&grep_generation)) {
+        for (ULONG i = 0; i < available; ++i)
+            CoTaskMemFree(out[i]);
+        return S_FALSE;
+    }
+    list->position += available;
+    if (fetched)
+        *fetched = available;
+    return available == count ? S_OK : S_FALSE;
+}
+
+static HRESULT WINAPI indexed_skip(IEnumIDList *enumerator, ULONG count)
+{
+    INDEXED_ENUM *list = (INDEXED_ENUM *)enumerator;
+    ULONG available = min(count, list->count - list->position);
+    list->position += available;
+    return available == count ? S_OK : S_FALSE;
+}
+
+static HRESULT WINAPI indexed_reset(IEnumIDList *enumerator)
+{
+    ((INDEXED_ENUM *)enumerator)->position = 0;
+    return S_OK;
+}
+
+static HRESULT WINAPI indexed_clone(IEnumIDList *enumerator, IEnumIDList **out);
+
+static IEnumIDListVtbl indexed_vtable = {
+    indexed_query_interface, indexed_add_ref, indexed_release, indexed_next, indexed_skip,
+    indexed_reset, indexed_clone
+};
+
+static INDEXED_ENUM *allocate_indexed_enum(UINT count)
+{
+    INDEXED_ENUM *list = CoTaskMemAlloc(sizeof(*list) + count * sizeof(*list->ids));
+    if (list) {
+        memset(list, 0, sizeof(*list) + count * sizeof(*list->ids));
+        list->iface.lpVtbl = &indexed_vtable;
+        list->refs = 1;
+        list->count = count;
+        list->ids = (PITEMID_CHILD *)(list + 1);
+    }
+    return list;
+}
+
+static HRESULT WINAPI indexed_clone(IEnumIDList *enumerator, IEnumIDList **out)
+{
+    INDEXED_ENUM *list = (INDEXED_ENUM *)enumerator;
+    INDEXED_ENUM *copy = allocate_indexed_enum(list->count);
+    *out = NULL;
+    if (!copy)
+        return E_OUTOFMEMORY;
+    for (UINT i = 0; i < list->count; ++i) {
+        copy->ids[i] = ILClone(list->ids[i]);
+        if (!copy->ids[i]) {
+            indexed_release(&copy->iface);
+            return E_OUTOFMEMORY;
+        }
+    }
+    copy->position = list->position;
+    copy->generation = list->generation;
+    *out = &copy->iface;
+    return S_OK;
+}
+
+static IEnumIDList *index_candidates(PCIDLIST_ABSOLUTE root, IShellItemArray *items, LONG generation)
+{
+    DWORD count = 0;
+    INDEXED_ENUM *list;
+    if (items && (FAILED(IShellItemArray_GetCount(items, &count)) || count > 256))
+        return NULL;
+    list = allocate_indexed_enum(count);
+    if (!list)
+        return NULL;
+    list->generation = generation;
+    for (DWORD i = 0; i < count; ++i) {
+        PIDLIST_ABSOLUTE id = NULL;
+        IShellItem *item = NULL;
+        PWSTR path = NULL;
+        if (SUCCEEDED(IShellItemArray_GetItemAt(items, i, &item))) {
+            if (SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) {
+                DWORD attributes = GetFileAttributesW(path);
+                if (attributes != INVALID_FILE_ATTRIBUTES &&
+                    !(attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DIRECTORY)) &&
+                    SUCCEEDED(SHGetIDListFromObject((IUnknown *)item, &id)) && ILIsParent(root, id, TRUE))
+                    list->ids[i] = ILClone(ILFindLastID(id));
+            }
+            IShellItem_Release(item);
+        }
+        CoTaskMemFree(path);
+        CoTaskMemFree(id);
+        if (!list->ids[i]) {
+            indexed_release(&list->iface);
+            return NULL;
+        }
+    }
+    return &list->iface;
+}
+
+typedef HRESULT (*GREP_ENUM_FOLDER)(void *, IShellFolder *);
+enum { GREP_ENUM_CALL = 0x19e8f, GREP_ENUM_TARGET = 0x186a0,
+       GREP_CONDITION_OFFSET = 0x38, GREP_ENUMERATOR_OFFSET = 0xa8, GREP_STOCK_STUB = 32 };
+static const BYTE grep_enum_code[] = {0xe8, 0x0c, 0xe8, 0xff, 0xff};
+static GREP_ENUM_FOLDER stock_grep_enum;
+static BYTE *grep_enum_call;
+static int32_t grep_enum_operand;
+static SRWLOCK grep_lock = SRWLOCK_INIT;
+static SRWLOCK grep_query_lock = SRWLOCK_INIT;
+static WCHAR grep_root[MAX_PATH], grep_query[EXACT_NAME_LIMIT + 32];
+static DIRECTORY_SEARCH *grep_index;
+static volatile LONG grep_enabled, grep_hits, grep_status;
+static volatile LONG64 grep_lookup_us;
+static LARGE_INTEGER grep_frequency;
+static LONG grep_query_generation;
+
+static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
+{
+    HRESULT hr = stock_grep_enum(query, folder);
+    IEnumIDList **stock = (IEnumIDList **)((BYTE *)query + GREP_ENUMERATOR_OFFSET);
+    ICondition *condition = *(ICondition **)((BYTE *)query + GREP_CONDITION_OFFSET);
+    PIDLIST_ABSOLUTE root = NULL;
+    PWSTR path = NULL;
+    IPersistFolder2 *persist = NULL;
+    IShellItemArray *items = NULL;
+    IEnumIDList *candidates = NULL;
+    WCHAR text[ARRAYSIZE(grep_query)];
+    LONG generation;
+    if (FAILED(hr) || !*stock || !condition || !ReadAcquire(&grep_enabled) ||
+        !TryAcquireSRWLockExclusive(&grep_lock))
+        return hr;
+    AcquireSRWLockShared(&grep_query_lock);
+    generation = grep_query_generation;
+    memcpy(text, grep_query, sizeof(text));
+    ReleaseSRWLockShared(&grep_query_lock);
+    if (generation == ReadAcquire(&grep_generation) && text[0] &&
+        SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
+        SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
+        SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) && !wcscmp(path, grep_root)) {
+        LARGE_INTEGER start, end;
+        QueryPerformanceCounter(&start);
+        HRESULT result = grep_index ? S_OK : directory_search_open(path, &grep_index);
+        if (SUCCEEDED(result))
+            result = directory_search_condition(grep_index, text, condition, TRUE, &items);
+        QueryPerformanceCounter(&end);
+        InterlockedExchange64(&grep_lookup_us, (end.QuadPart - start.QuadPart) * 1000000 /
+                                                grep_frequency.QuadPart);
+        if (SUCCEEDED(result))
+            candidates = index_candidates(root, items, generation);
+        if (candidates && ReadAcquire(&grep_generation) == generation && ReadAcquire(&grep_enabled)) {
+            IEnumIDList_Release(*stock);
+            *stock = candidates;
+            candidates = NULL;
+            InterlockedIncrement(&grep_hits);
+        } else if (SUCCEEDED(result)) {
+            result = HRESULT_FROM_WIN32(candidates ? ERROR_CANCELLED : ERROR_INVALID_DATA);
+        }
+        InterlockedExchange(&grep_status, result);
+    }
+    if (candidates)
+        IEnumIDList_Release(candidates);
+    if (items)
+        IShellItemArray_Release(items);
+    if (persist)
+        IPersistFolder2_Release(persist);
+    CoTaskMemFree(path);
+    CoTaskMemFree(root);
+    ReleaseSRWLockExclusive(&grep_lock);
+    return hr;
+}
 
 static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD flags)
 {
@@ -239,6 +466,15 @@ static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD fla
     HRESULT result;
     exact_search = ReadAcquire(&search_timer_delay) && GetCurrentThreadId() == search_thread &&
                    flags == 1 && exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped);
+    if (ReadAcquire(&grep_enabled) && GetCurrentThreadId() == search_thread && flags == 1) {
+        PCWSTR input = exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped) ? text : L"";
+        AcquireSRWLockExclusive(&grep_query_lock);
+        if (grep_query_generation != ReadAcquire(&grep_generation) || wcscmp(grep_query, input)) {
+            wcscpy_s(grep_query, ARRAYSIZE(grep_query), input);
+            grep_query_generation = InterlockedIncrement(&grep_generation);
+        }
+        ReleaseSRWLockExclusive(&grep_query_lock);
+    }
     result = stock_search_notify(view, text, stripped, flags);
     exact_search = previous;
     return result;
@@ -361,6 +597,99 @@ static DWORD remove_search_timer(void)
     memcpy(&original_timer, search_timer_code + 3, sizeof(original_timer));
     /* Keep the pinned stub valid for any call already in progress. */
     return write_search_operands(notify, timer, original_notify, original_timer);
+}
+
+static DWORD write_grep_operand(int32_t value)
+{
+    DWORD old, ignore;
+    BOOL flushed, restored;
+    if (!VirtualProtect(grep_enum_call, sizeof(grep_enum_code), PAGE_EXECUTE_READWRITE, &old))
+        return GetLastError();
+    InterlockedExchange((volatile LONG *)(grep_enum_call + 1), value);
+    flushed = FlushInstructionCache(GetCurrentProcess(), grep_enum_call, sizeof(grep_enum_code));
+    restored = VirtualProtect(grep_enum_call, sizeof(grep_enum_code), old, &ignore);
+    return flushed && restored ? ERROR_SUCCESS : ERROR_INVALID_STATE;
+}
+
+static DWORD remove_search_index(void)
+{
+    int32_t current, original_operand;
+    DWORD result = ERROR_SUCCESS;
+    InterlockedExchange(&grep_enabled, FALSE);
+    InterlockedIncrement(&grep_generation);
+    if (memcmp(grep_enum_call, grep_enum_code, sizeof(grep_enum_code))) {
+        memcpy(&current, grep_enum_call + 1, sizeof(current));
+        if (grep_enum_call[0] != grep_enum_code[0] || current != grep_enum_operand)
+            return ERROR_REVISION_MISMATCH;
+        memcpy(&original_operand, grep_enum_code + 1, sizeof(original_operand));
+        result = write_grep_operand(original_operand);
+    }
+    if (!TryAcquireSRWLockExclusive(&grep_lock))
+        return result ? result : ERROR_BUSY;
+    directory_search_close(grep_index);
+    grep_index = NULL;
+    ReleaseSRWLockExclusive(&grep_lock);
+    return result;
+}
+
+static DWORD install_search_index(ATOM path)
+{
+    static const BYTE digest[32] = {
+        0x91,0x25,0x1f,0xaf,0x8e,0x50,0x02,0x09,0x6d,0x2d,0xdb,0xef,0xad,0xa0,0x3a,0xae,
+        0x22,0x2d,0x1e,0x7d,0xa3,0x98,0xbb,0xb3,0xc0,0x87,0x11,0x6b,0x5d,0x59,0x90,0xfe
+    };
+    static const BYTE jump[] = {0xff, 0x25, 0, 0, 0, 0};
+    HMODULE module, pinned;
+    BYTE *call, *stub;
+    int32_t relative;
+    DWORD old, error;
+    const uintptr_t target = (uintptr_t)grep_enum_folder;
+    uintptr_t next;
+    MEM_ADDRESS_REQUIREMENTS range = {0};
+    MEM_EXTENDED_PARAMETER parameter = {0};
+    if (grep_enum_call)
+        return ERROR_ALREADY_EXISTS;
+    if (!GlobalGetAtomNameW(path, grep_root, ARRAYSIZE(grep_root)))
+        return ERROR_INVALID_PARAMETER;
+    if (!QueryPerformanceFrequency(&grep_frequency))
+        return ERROR_NOT_SUPPORTED;
+    module = GetModuleHandleW(L"Windows.Storage.Search.dll");
+    if (!module || !image_matches(module, digest))
+        return ERROR_REVISION_MISMATCH;
+    call = (BYTE *)module + GREP_ENUM_CALL;
+    if (memcmp(call, grep_enum_code, sizeof(grep_enum_code)))
+        return ERROR_REVISION_MISMATCH;
+    next = (uintptr_t)(call + sizeof(grep_enum_code));
+    range.LowestStartingAddress = (void *)(((uintptr_t)module + GREP_ENUM_TARGET -
+                                           INT32_MAX + 0xffff) & ~(uintptr_t)0xffff);
+    range.HighestEndingAddress = (void *)(((next + INT32_MAX) & ~(uintptr_t)0xffff) - 1);
+    parameter.Type = MemExtendedParameterAddressRequirements;
+    parameter.Pointer = &range;
+    stub = VirtualAlloc2(GetCurrentProcess(), NULL, 4096, MEM_COMMIT | MEM_RESERVE,
+                         PAGE_READWRITE, &parameter, 1);
+    if (!stub)
+        return GetLastError();
+    memcpy(stub, jump, sizeof(jump));
+    memcpy(stub + sizeof(jump), &target, sizeof(target));
+    stub[GREP_STOCK_STUB] = 0xe9;
+    relative = (int32_t)(((intptr_t)module + GREP_ENUM_TARGET) -
+                         (intptr_t)(stub + GREP_STOCK_STUB + 5));
+    memcpy(stub + GREP_STOCK_STUB + 1, &relative, sizeof(relative));
+    if (!VirtualProtect(stub, 4096, PAGE_EXECUTE_READ, &old) ||
+        !FlushInstructionCache(GetCurrentProcess(), stub, 4096) ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (PCWSTR)grep_enum_folder, &pinned)) {
+        error = GetLastError();
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return error;
+    }
+    stock_grep_enum = (GREP_ENUM_FOLDER)(stub + GREP_STOCK_STUB);
+    grep_enum_call = call;
+    grep_enum_operand = (int32_t)((intptr_t)stub - (intptr_t)next);
+    error = write_grep_operand(grep_enum_operand);
+    if (error)
+        remove_search_index();
+    return error;
 }
 
 typedef HRESULT (WINAPI *NATIVE_COPY)(PCWSTR, PCWSTR, COPYFILE2_EXTENDED_PARAMETERS *);
@@ -713,6 +1042,28 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == copy_window && message->lParam == 28) {
                 SetPropW(message->hwnd, L"stdio.lab.walk-device-limit",
                          (HANDLE)((UINT_PTR)ReadAcquire(&walk_device_limit) + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 30) {
+                DWORD result = install_search_index(HIWORD(message->lParam));
+                SetPropW(message->hwnd, L"stdio.lab.index-install", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && grep_enum_call &&
+                       (message->lParam == 31 || message->lParam == 32)) {
+                InterlockedIncrement(&grep_generation);
+                InterlockedExchange(&grep_enabled, message->lParam == 31);
+                InterlockedExchange(&grep_status, E_PENDING);
+                InterlockedExchange64(&grep_lookup_us, 0);
+                SetPropW(message->hwnd, L"stdio.lab.index-mode", (HANDLE)(UINT_PTR)1);
+            } else if (message->hwnd == search_window && message->lParam == 33) {
+                SetPropW(message->hwnd, L"stdio.lab.index-hits",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_hits) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 34) {
+                DWORD result = remove_search_index();
+                SetPropW(message->hwnd, L"stdio.lab.index-remove", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && message->lParam == 35) {
+                DWORD result = (DWORD)ReadAcquire(&grep_status);
+                SetPropW(message->hwnd, L"stdio.lab.index-status", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && message->lParam == 36) {
+                SetPropW(message->hwnd, L"stdio.lab.index-lookup-us",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&grep_lookup_us) + 1));
             }
         }
     }

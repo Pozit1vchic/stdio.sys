@@ -8,7 +8,10 @@ param(
     [string]$LabSearchDll,
     [switch]$CheckSearchFallback,
     [switch]$CompareShortTimer,
-    [switch]$CheckSearchReplacement
+    [switch]$CheckSearchReplacement,
+    [switch]$CompareSearchIndex,
+    [switch]$CheckIndexDirectoryFallback,
+    [switch]$CheckIndexRename
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -18,7 +21,19 @@ if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the sea
 if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $CheckSearchFallback)) {
     throw 'Short timer measurements require the active exact search lab.'
 }
-if ($CheckSearchReplacement -and !$CompareShortTimer) { throw 'Replacement compares both timer lengths.' }
+if ($CheckSearchReplacement -and !$CompareShortTimer -and !$CompareSearchIndex) {
+    throw 'Replacement requires a timer or index comparison.'
+}
+if ($CompareSearchIndex -and (!$LabSearchDll -or $CheckSearchFallback -or
+    $CompareShortTimer -or $Rounds % 4)) {
+    throw 'The index comparison requires the lab DLL and a multiple of four rounds.'
+}
+if ($CheckIndexDirectoryFallback -and !$CompareSearchIndex) {
+    throw 'The nested directory control requires the index comparison.'
+}
+if ($CheckIndexRename -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallback -or $CheckSearchReplacement)) {
+    throw 'The rename control requires an otherwise unmodified index comparison.'
+}
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
     if (!$CheckSearchFallback -and $Rounds % 2) { throw 'Use an even number of paired search rounds.' }
@@ -170,6 +185,11 @@ try {
         foreach ($path in $extraPaths) { [IO.File]::WriteAllBytes($path, $data) }
         $directoryCount += $extraPaths.Count
     }
+    if ($CheckIndexDirectoryFallback) {
+        $nested = Join-Path $target 'nested'
+        [void][IO.Directory]::CreateDirectory($nested)
+        $directoryCount++
+    }
     if ($CheckSearchFallback) {
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 16, 'stdio.lab.search-mode')
         $controls = @(
@@ -202,7 +222,23 @@ try {
         [void](Wait-TestValue {
             !$view.Busy -and $view.Document.Folder.Self.Path -eq $control
         } "Explorer did not return to the control folder before round $round.")
+        if ($CheckIndexRename -and $round -gt 1) {
+            $from = if ($round % 2) { $renamedName } else { $originalName }
+            $to = if ($round % 2) { $originalName } else { $renamedName }
+            [IO.File]::Move((Join-Path $target $from), (Join-Path $target $to))
+        }
         if ($Search) { $searchValue = Open-SearchBox }
+        if ($CompareSearchIndex -and !$indexReady) {
+            $explorer.Refresh()
+            $searchImage = $explorer.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
+            if (!$searchImage) { throw 'The stock search module is not loaded.' }
+            $indexCall = [IntPtr]::Add($searchImage.BaseAddress, 0x19e8f)
+            $originalIndexCall = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $indexCall, 5))
+            $install = [ExplorerProcessProbe]::LabCommandWithPath($window, $owner, $labPath, 30,
+                $target, 'stdio.lab.index-install')
+            if ($install) { throw "The search index refused to install, Win32 error $install." }
+            $indexReady = $true
+        }
         $searchText = $locationNeedle = 'fixture-00000'
         $expectedItem = $firstItem
         if ($labReady) {
@@ -211,6 +247,21 @@ try {
             $expectedItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $locationNeedle
             $searchText = 'System.FileName:="{0}"' -f $locationNeedle
             $active = [bool](($pair % 4 -in 1,2) -xor ($round % 2 -eq 0))
+            if ($CompareSearchIndex) {
+                $block = [int][Math]::Floor(($round - 1) / 4)
+                $mode = (($round - 1) % 4) -bxor ($block % 4)
+                $locationNeedle = if ($block % 2) { $unicodeName } else { $originalName }
+                if ($CheckIndexRename) {
+                    $locationNeedle = if ($round % 2) { $originalName } else { $renamedName }
+                }
+                $expectedItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $locationNeedle
+                $searchText = 'System.FileName:="{0}"' -f $locationNeedle
+                $active = [bool]($mode -band 1)
+                $indexActive = [bool]($mode -band 2)
+                $indexCommand = if ($indexActive) { 31 } else { 32 }
+                [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $indexCommand, 'stdio.lab.index-mode')
+                $indexBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits')
+            }
             $command = if ($CompareShortTimer) {
                 if ($active) { 29 } else { 16 }
             } elseif ($active) { 16 } else { 17 }
@@ -288,8 +339,10 @@ try {
         if ($labReady) {
             $hits = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 18, 'stdio.lab.search-hits') -
                     $hitsBefore
-            if ((!$CheckSearchReplacement -and $hits -ne [int]($active -or $CompareShortTimer)) -or
-                ($CheckSearchReplacement -and $hits -notin 1,2)) {
+            $timerActive = $active -or $CompareShortTimer
+            if ((!$CheckSearchReplacement -and $hits -ne [int]$timerActive) -or
+                ($CheckSearchReplacement -and (($timerActive -and $hits -notin 1,2) -or
+                    (!$timerActive -and $hits)))) {
                 throw "Unexpected number of search timer adjustments: $hits."
             }
             $result | Add-Member -NotePropertyMembers @{
@@ -299,6 +352,21 @@ try {
                 SearchTimerAdjustments = $hits
                 SearchQuery = $searchText
                 EarlierQueryGapMs = $editGap
+            }
+        }
+        if ($indexReady) {
+            $indexHits = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits') - $indexBefore
+            $indexStatus = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 35, 'stdio.lab.index-status')
+            $lookupUs = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 36, 'stdio.lab.index-lookup-us')
+            $expectIndex = $indexActive -and !$CheckIndexDirectoryFallback
+            if ((!$expectIndex -and $indexHits) -or ($expectIndex -and !$indexHits) -or
+                ($indexActive -and $CheckIndexDirectoryFallback -and $indexStatus -ne 2147500033)) {
+                throw ('Unexpected stdio index hits ({0}); last lookup returned 0x{1:X8}.' -f $indexHits, $indexStatus)
+            }
+            $result | Add-Member -NotePropertyMembers @{
+                IndexEnabled = $indexActive
+                IndexHits = $indexHits
+                IndexLookupMs = $(if ($indexActive) { $lookupUs / 1000 })
             }
         }
         if ($SearchRename) {
@@ -360,6 +428,12 @@ try {
     $labCleanupError = $null
     if ($labReady) {
         try {
+            if ($indexReady) {
+                $removed = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 34, 'stdio.lab.index-remove')
+                if ($removed) { throw "Could not restore the native search enumerator, Win32 error $removed." }
+                if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $indexCall, 5)) -ne
+                    $originalIndexCall) { throw 'The native search enumerator was not restored.' }
+            }
             $removed = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 19, 'stdio.lab.search-remove')
             if ($removed) { throw "Could not restore the native search calls, Win32 error $removed." }
             if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5)) -ne $originalNotify -or
@@ -372,8 +446,9 @@ try {
     }
     if ($view) { $view.Quit() }
     if ([IO.Directory]::Exists($target)) {
+        if ($nested -and [IO.Directory]::Exists($nested)) { [IO.Directory]::Delete($nested) }
         foreach ($path in $extraPaths) { [IO.File]::Delete($path) }
-        if ($SearchRename) { [IO.File]::Delete((Join-Path $target $renamedName)) }
+        if ($SearchRename -or $CheckIndexRename) { [IO.File]::Delete((Join-Path $target $renamedName)) }
         for ($i = 0; $i -lt $FileCount; $i++) {
             [IO.File]::Delete((Join-Path $target ('fixture-{0:d5}.bin' -f $i)))
         }

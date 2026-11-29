@@ -50,7 +50,7 @@ static HRESULT query_shell_index_as(IQueryParser *parser, DIRECTORY_SEARCH *sear
     if (SUCCEEDED(hr)) {
         hr = IQuerySolution_GetQuery(solution, &condition, NULL);
         if (SUCCEEDED(hr))
-            hr = directory_search_condition(search, query, condition, items);
+            hr = directory_search_condition(search, query, condition, FALSE, items);
         if (condition)
             ICondition_Release(condition);
         IQuerySolution_Release(solution);

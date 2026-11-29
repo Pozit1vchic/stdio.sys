@@ -1150,7 +1150,8 @@ static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
     return hr;
 }
 
-static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellItemArray **items)
+static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, BOOL flat_only,
+                                 IShellItemArray **items)
 {
     INDEX *index;
     PIDLIST_ABSOLUTE *ids = NULL;
@@ -1166,6 +1167,8 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     search->ready = !error;
     if (error || !index->watch_pending)
         return HRESULT_FROM_WIN32(error ? error : ERROR_RETRY);
+    if (flat_only && index->live)
+        return E_NOTIMPL;
     build_exact_names(index, index->files, index->file_count);
     if ((index->file_count || index->live) && !index->exact_names)
         return E_OUTOFMEMORY;
@@ -1221,37 +1224,68 @@ static BOOL condition_matches_input(ICondition *condition, PCWSTR component, siz
     return matches;
 }
 
-HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
-                                   IShellItemArray **items)
+static BOOL exact_name_leaf(ICondition *condition, PCWSTR component, size_t length)
 {
-    PCWSTR component;
-    WCHAR name[EXACT_NAME_LIMIT + 1];
     CONDITION_TYPE type;
     CONDITION_OPERATION operation;
     PWSTR property = NULL;
+    BOOL matches = FALSE;
+    if (SUCCEEDED(ICondition_GetConditionType(condition, &type)) && type == CT_LEAF_CONDITION &&
+        SUCCEEDED(ICondition_GetComparisonInfo(condition, &property, &operation, NULL)))
+        matches = operation == COP_EQUAL && property &&
+                  CompareStringOrdinal(property, -1, L"System.FileName", -1, TRUE) == CSTR_EQUAL &&
+                  condition_matches_input(condition, component, length);
+    CoTaskMemFree(property);
+    return matches;
+}
+
+static BOOL required_exact_name(ICondition *condition, PCWSTR component, size_t length)
+{
+    /* The SDK declares IID_ICondition but does not provide it in uuid.lib. */
+    static const IID iid_condition = {
+        0x0fc988d4, 0xc935, 0x4b97, {0xa9,0x73,0x46,0x28,0x2e,0xa1,0x75,0xc8}
+    };
+    CONDITION_TYPE type;
+    IEnumUnknown *children = NULL;
+    IUnknown *item;
+    BOOL matches = FALSE;
+    if (FAILED(ICondition_GetConditionType(condition, &type)))
+        return FALSE;
+    if (type == CT_LEAF_CONDITION)
+        return exact_name_leaf(condition, component, length);
+    if (type != CT_AND_CONDITION ||
+        FAILED(ICondition_GetSubConditions(condition, &IID_IEnumUnknown, (void **)&children)) || !children)
+        return FALSE;
+    while (!matches && IEnumUnknown_Next(children, 1, &item, NULL) == S_OK) {
+        ICondition *leaf = NULL;
+        if (SUCCEEDED(IUnknown_QueryInterface(item, &iid_condition, (void **)&leaf))) {
+            matches = exact_name_leaf(leaf, component, length);
+            ICondition_Release(leaf);
+        }
+        IUnknown_Release(item);
+    }
+    IEnumUnknown_Release(children);
+    return matches;
+}
+
+HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
+                                   BOOL flat_only, IShellItemArray **items)
+{
+    PCWSTR component;
+    WCHAR name[EXACT_NAME_LIMIT + 1];
     size_t name_length;
-    HRESULT hr;
     if (!search || !query || !condition || !items)
         return E_INVALIDARG;
     if (!exact_name_query(query, &component, &name_length))
         return E_NOTIMPL;
-    hr = ICondition_GetConditionType(condition, &type);
-    if (FAILED(hr) || type != CT_LEAF_CONDITION)
-        return FAILED(hr) ? hr : E_NOTIMPL;
-    hr = ICondition_GetComparisonInfo(condition, &property, &operation, NULL);
-    if (SUCCEEDED(hr)) {
-        if (operation == COP_EQUAL && property &&
-            CompareStringOrdinal(property, -1, L"System.FileName", -1, TRUE) == CSTR_EQUAL &&
-            condition_matches_input(condition, component, name_length)) {
-            wmemcpy(name, component, name_length);
-            name[name_length] = 0;
-            hr = search_exact_name(search, name, items);
-        } else {
-            hr = E_NOTIMPL;
-        }
-    }
-    CoTaskMemFree(property);
-    return hr;
+    /* Explorer appends predicates to the crawl condition. The stock caller
+       still evaluates the full condition on every candidate. */
+    if (flat_only ? !required_exact_name(condition, component, name_length) :
+                    !exact_name_leaf(condition, component, name_length))
+        return E_NOTIMPL;
+    wmemcpy(name, component, name_length);
+    name[name_length] = 0;
+    return search_exact_name(search, name, flat_only, items);
 }
 
 DWORD index_console(const wchar_t *drive)
