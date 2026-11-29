@@ -25,12 +25,14 @@ if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $C
 if ($CheckSearchReplacement -and !$CompareShortTimer -and !$CompareSearchIndex) {
     throw 'Replacement requires a timer or index comparison.'
 }
-if ($CompareSearchIndex -and (!$LabSearchDll -or $CheckSearchFallback -or
-    $CompareShortTimer -or $Rounds % 4)) {
+if ($CompareSearchIndex -and (!$LabSearchDll -or $CheckSearchFallback -or $Rounds % 4)) {
     throw 'The index comparison requires the lab DLL and a multiple of four rounds.'
 }
 if ($CheckIndexDirectoryFallback -and !$CompareSearchIndex) {
     throw 'The nested directory control requires the index comparison.'
+}
+if ($CompareSearchIndex -and $CompareShortTimer -and ($CheckIndexDirectoryFallback -or $CheckIndexRename)) {
+    throw 'The indexed timer comparison requires an index-eligible fixture with stable names.'
 }
 if ($CheckIndexRename -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallback -or $CheckSearchReplacement)) {
     throw 'The rename control requires an otherwise unmodified index comparison.'
@@ -280,7 +282,7 @@ try {
                 $expectedItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $locationNeedle
                 $searchText = 'System.FileName:="{0}"' -f $locationNeedle
                 $active = [bool]($mode -band 1)
-                $indexActive = [bool]($mode -band 2)
+                $indexActive = $CompareShortTimer -or [bool]($mode -band 2)
                 $indexCommand = if ($indexActive) { 31 } else { 32 }
                 [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $indexCommand, 'stdio.lab.index-mode')
                 $indexBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits')
@@ -336,10 +338,13 @@ try {
         if ($CheckSearchReplacement) {
             Start-Sleep -Milliseconds 600
             $currentList = [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $listPane)
-            if (!$currentList -or !$currentList.FindFirst($scope, $expectedItem) -or
-                $currentList.FindFirst($scope, $earlierItem) -or
-                !([string]$view.LocationName).Contains($locationNeedle)) {
-                throw 'The earlier search replaced or contaminated the final results.'
+            $lastLocation = [string]$view.LocationName
+            $hasFinal = [bool]($currentList -and $currentList.FindFirst($scope, $expectedItem))
+            $hasEarlier = [bool]($currentList -and $currentList.FindFirst($scope, $earlierItem))
+            if (!$hasFinal -or $hasEarlier -or !$lastLocation.Contains($locationNeedle)) {
+                throw (("Explorer did not retain the final search in round {0}: '{1}', expected '{2}', " +
+                        "final result present={3}, earlier result present={4}.") -f
+                       $round, $lastLocation, $locationNeedle, $hasFinal, $hasEarlier)
             }
         }
         $result = [pscustomobject]@{
