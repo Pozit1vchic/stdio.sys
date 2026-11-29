@@ -5,6 +5,8 @@ param(
     [ValidateRange(1, 20)][int]$Rounds = 5,
     [switch]$Recycle,
     [switch]$ClipboardVerbs,
+    [switch]$KeyboardShortcuts,
+    [switch]$CompareKeyboardShortcuts,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
     [switch]$ProfileCopyPhases,
@@ -14,6 +16,13 @@ param(
 
 # Run with Windows PowerShell -STA on an interactive desktop and local NTFS.
 $ErrorActionPreference = 'Stop'
+if (($KeyboardShortcuts -or $CompareKeyboardShortcuts) -and
+    (!$FlatSelection -or !$ClipboardVerbs -or $Operation -ne 'Copy')) {
+    throw 'Keyboard shortcuts require a flat clipboard copy in the isolated window.'
+}
+if ($CompareKeyboardShortcuts -and ($KeyboardShortcuts -or $Rounds % 4)) {
+    throw 'The keyboard comparison requires a multiple of four rounds.'
+}
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
 if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies to transfers only.' }
 if ($Recycle -and !$PSBoundParameters.ContainsKey('FileCount')) { $FileCount = 1 }
@@ -36,6 +45,7 @@ if ($LabCopyDll) {
     Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 }
 if ($ClipboardVerbs -or $CheckCollision) { Add-Type -AssemblyName System.Windows.Forms }
+if ($KeyboardShortcuts -or $CompareKeyboardShortcuts) { Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes }
 Add-Type @"
 using System;
 using System.ComponentModel;
@@ -84,6 +94,56 @@ public static class TransferProbe
     }
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, Input[] events, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input { public uint Type; public InputData Data; }
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputData
+    {
+        [FieldOffset(0)] public KeyboardInput Key;
+        [FieldOffset(0)] public MouseInput Mouse;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort Key, Scan;
+        public uint Flags, Time;
+        public UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr Extra;
+    }
+
+    private static Input KeyEvent(ushort key, bool up)
+    {
+        return new Input { Type = 1, Data = new InputData { Key =
+            new KeyboardInput { Key = key, Flags = up ? 2u : 0u } } };
+    }
+
+    public static void SendControlKey(IntPtr target, ushort key)
+    {
+        const ushort Control = 0x11;
+        if (GetForegroundWindow() != target)
+            throw new InvalidOperationException("The keyboard fixture lost foreground focus.");
+        if (GetAsyncKeyState(Control) < 0 || GetAsyncKeyState(0x10) < 0 || GetAsyncKeyState(0x12) < 0)
+            throw new InvalidOperationException("A modifier key is already down.");
+        var events = new[] { KeyEvent(Control, false), KeyEvent(key, false),
+                             KeyEvent(key, true), KeyEvent(Control, true) };
+        if (SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(Input))) != (uint)events.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass,
@@ -132,19 +192,57 @@ function Wait-Observed([scriptblock]$Read, [string]$Message) {
     throw $Message
 }
 
+function Wait-TransferClipboard([uint32]$PriorSequence, [string[]]$Paths, [string]$Action,
+                                [switch]$ConfirmExisting) {
+    $expected = [Collections.Generic.HashSet[string]]::new($Paths, [StringComparer]::OrdinalIgnoreCase)
+    Wait-Observed {
+        $sequence = [TransferProbe]::GetClipboardSequenceNumber()
+        if (!$ConfirmExisting -and $sequence -eq $PriorSequence) { return }
+        $pathsOnClipboard = [Windows.Forms.Clipboard]::GetFileDropList()
+        if ($sequence -eq [TransferProbe]::GetClipboardSequenceNumber() -and
+            $pathsOnClipboard.Count -eq $expected.Count -and $expected.SetEquals([string[]]@($pathsOnClipboard))) {
+            $sequence
+        }
+    } "Explorer did not set the clipboard for $Action."
+}
+
 function Set-TransferClipboard($Item, [string[]]$Paths, [string]$Verb, [switch]$Collection) {
     if (!$Item) { throw 'The source fixture did not resolve in Explorer.' }
     $priorSequence = [TransferProbe]::GetClipboardSequenceNumber()
-    $expected = [Collections.Generic.HashSet[string]]::new($Paths, [StringComparer]::OrdinalIgnoreCase)
     if ($Collection) { $Item.InvokeVerbEx($Verb) } else { $Item.InvokeVerb($Verb) }
-    Wait-Observed {
-        $sequence = [TransferProbe]::GetClipboardSequenceNumber()
-        if ($sequence -eq $priorSequence) { return }
-        $pathsOnClipboard = [Windows.Forms.Clipboard]::GetFileDropList()
-        if ($pathsOnClipboard.Count -eq $expected.Count -and $expected.SetEquals([string[]]@($pathsOnClipboard))) {
-            [TransferProbe]::GetClipboardSequenceNumber()
+    Wait-TransferClipboard $priorSequence $Paths $Verb
+}
+
+function Open-KeyboardFolder([string]$Path) {
+    $view.Navigate2($Path)
+    $window = [IntPtr]$view.HWND
+    $list = Wait-Observed {
+        if ($view.Busy -or $view.Document.Folder.Self.Path -ne $Path) { return }
+        $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
+        $rootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $keyboardListCondition)
+    } "Explorer did not open the keyboard fixture: $Path"
+    [void][TransferProbe]::SetForegroundWindow($window)
+    $list.SetFocus()
+}
+
+function Send-TransferShortcut([string]$Path, [char]$Key) {
+    $window = [IntPtr]$view.HWND
+    [uint32]$actual = 0
+    [void][TransferProbe]::GetWindowThreadProcessId($window, [ref]$actual)
+    if ($actual -ne $owner -or $view.Document.Folder.Self.Path -ne $Path -or
+        [TransferProbe]::GetForegroundWindow() -ne $window) {
+        throw "The isolated Explorer window lost focus or changed folders before Ctrl+$Key."
+    }
+    $element = [Windows.Automation.AutomationElement]::FocusedElement
+    $walker = [Windows.Automation.TreeWalker]::RawViewWalker
+    while ($element -and $element.Current.ProcessId -eq $owner) {
+        if ($element.Current.AutomationId -eq 'listview') {
+            [TransferProbe]::SendControlKey($window, [uint16]$Key)
+            return
         }
-    } "Explorer did not set the clipboard for $Verb."
+        $element = $walker.GetParent($element)
+    }
+    throw "The file list lost keyboard focus before Ctrl+$Key."
 }
 
 function Wait-CopyAccounting([long]$Before, [int]$Minimum) {
@@ -170,6 +268,10 @@ $clipboard = $null
 $clipboardSequence = $null
 $labReady = $false
 $payloadSize = 65536
+if ($KeyboardShortcuts -or $CompareKeyboardShortcuts) {
+    $keyboardListCondition = New-Object Windows.Automation.PropertyCondition(
+        [Windows.Automation.AutomationElement]::AutomationIdProperty, 'listview')
+}
 $bytes = [byte[]]::new($payloadSize)
 [Random]::new(12345).NextBytes($bytes)
 
@@ -360,6 +462,13 @@ try {
     $operations = @($operations)
     if ($ClipboardVerbs) { $clipboard = [TransferProbe+ClipboardBackup]::new() }
     for ($round = 1; $round -le $Rounds; $round++) {
+        $useKeyboard = $KeyboardShortcuts -or ($CompareKeyboardShortcuts -and $round % 4 -in 2,3)
+        if ($CompareKeyboardShortcuts -and !$useKeyboard -and $view.Document.Folder.Self.Path -ne $target) {
+            $view.Navigate2($target)
+            [void](Wait-Observed {
+                !$view.Busy -and $view.Document.Folder.Self.Path -eq $target
+            } 'Explorer did not return to the clipboard-verb fixture.')
+        }
         foreach ($transfer in $operations) {
             if ($labReady) {
                 $before = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21, 'stdio.lab.copy-accounted')
@@ -373,9 +482,13 @@ try {
                 $pasteFolder = $destination.ParseName([IO.Path]::GetFileName($output)).GetFolder
                 if (!$pasteFolder) { throw 'The flat destination did not resolve in Explorer.' }
             }
+            $expectedHashes = @{}
             $paths = for ($i = 0; $i -lt $FileCount; $i++) {
                 $name = '{0:d4}.bin' -f $i
-                [IO.File]::WriteAllBytes((Join-Path $source $name), $bytes)
+                $sourcePath = Join-Path $source $name
+                if ($FlatSelection) { [BitConverter]::GetBytes($i).CopyTo($bytes, 0) }
+                [IO.File]::WriteAllBytes($sourcePath, $bytes)
+                if ($FlatSelection) { $expectedHashes[$name] = (Get-FileHash -LiteralPath $sourcePath).Hash }
                 Join-Path $output $name
             }
             $firstSource = Join-Path $source '0000.bin'
@@ -387,16 +500,30 @@ try {
                     [TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
                     throw 'The clipboard changed outside the test.'
                 }
-                $sourceFolder = if ($SourceBuildDirectory) {
-                    $shell.NameSpace($sourceRoot)
-                } else { $view.Document.Folder.ParentFolder }
-                if (!$sourceFolder) { throw 'The test source folder did not resolve in Explorer.' }
-                $item = $sourceFolder.ParseName([IO.Path]::GetFileName($source))
-                $verb = if ($transfer -eq 'Copy') { 'copy' } else { 'cut' }
-                if ($FlatSelection) {
-                    $clipboardSequence = Set-TransferClipboard ($item.GetFolder.Items()) ([IO.Directory]::GetFiles($source)) $verb -Collection
+                if ($useKeyboard) {
+                    Open-KeyboardFolder $source
+                    $priorSequence = [TransferProbe]::GetClipboardSequenceNumber()
+                    Send-TransferShortcut $source 'A'
+                    [void](Wait-Observed {
+                        $view.Document.SelectedItems().Count -eq $FileCount
+                    } 'Explorer did not select the complete fixture.')
+                    Send-TransferShortcut $source 'C'
+                    $keyboardPaths = [IO.Directory]::GetFiles($source)
+                    $clipboardSequence = Wait-TransferClipboard $priorSequence $keyboardPaths 'Ctrl+C'
+                    Open-KeyboardFolder $output
+                    $clipboardSequence = Wait-TransferClipboard $clipboardSequence $keyboardPaths 'Ctrl+V' -ConfirmExisting
                 } else {
-                    $clipboardSequence = Set-TransferClipboard $item $source $verb
+                    $sourceFolder = if ($SourceBuildDirectory) {
+                        $shell.NameSpace($sourceRoot)
+                    } else { $view.Document.Folder.ParentFolder }
+                    if (!$sourceFolder) { throw 'The test source folder did not resolve in Explorer.' }
+                    $item = $sourceFolder.ParseName([IO.Path]::GetFileName($source))
+                    $verb = if ($transfer -eq 'Copy') { 'copy' } else { 'cut' }
+                    if ($FlatSelection) {
+                        $clipboardSequence = Set-TransferClipboard ($item.GetFolder.Items()) ([IO.Directory]::GetFiles($source)) $verb -Collection
+                    } else {
+                        $clipboardSequence = Set-TransferClipboard $item $source $verb
+                    }
                 }
             }
             $explorer.Refresh()
@@ -413,7 +540,8 @@ try {
                 if ([TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
                     throw 'The clipboard changed before paste.'
                 }
-                $pasteFolder.Self.InvokeVerb('paste')
+                if ($useKeyboard) { Send-TransferShortcut $output 'V' }
+                else { $pasteFolder.Self.InvokeVerb('paste') }
             }
             elseif ($transfer -eq 'Copy') { $destination.CopyHere($source) }
             else { $destination.MoveHere($source) }
@@ -430,7 +558,8 @@ try {
             $explorer.Refresh()
             $cpuMs = $explorer.TotalProcessorTime.TotalMilliseconds - $cpu
             foreach ($path in $paths) {
-                if ((Get-FileHash -LiteralPath $path).Hash -ne $expectedHash) {
+                $hash = if ($FlatSelection) { $expectedHashes[[IO.Path]::GetFileName($path)] } else { $expectedHash }
+                if ((Get-FileHash -LiteralPath $path).Hash -ne $hash) {
                     throw "Unexpected output hash for $path"
                 }
             }
@@ -457,7 +586,8 @@ try {
             if ($labReady -and $accounted -ne $FileCount) { throw "Expected $FileCount native copies, saw $accounted." }
             $result = [pscustomobject]@{
                 Operation = $transfer
-                EntryPoint = $(if ($clipboard) { 'ClipboardVerbs' } else { 'FolderAutomation' })
+                EntryPoint = $(if ($useKeyboard) { 'KeyboardShortcuts' }
+                               elseif ($clipboard) { 'ClipboardVerbs' } else { 'FolderAutomation' })
                 FlatSelection = [bool]$FlatSelection
                 Round = $round
                 ExplorerPID = $owner
