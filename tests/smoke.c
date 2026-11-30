@@ -42,7 +42,8 @@ static BOOL shell_results_are(IShellItemArray *items, PCWSTR first, PCWSTR secon
 }
 
 static HRESULT query_shell_index_as(IQueryParser *parser, DIRECTORY_SEARCH *search, PCWSTR query,
-                                    PCWSTR parsed_query, IShellItemArray **items)
+                                    PCWSTR parsed_query, DIRECTORY_SEARCH_CANCEL cancelled, void *context,
+                                    IShellItemArray **items)
 {
     IQuerySolution *solution;
     ICondition *condition = NULL;
@@ -50,7 +51,7 @@ static HRESULT query_shell_index_as(IQueryParser *parser, DIRECTORY_SEARCH *sear
     if (SUCCEEDED(hr)) {
         hr = IQuerySolution_GetQuery(solution, &condition, NULL);
         if (SUCCEEDED(hr))
-            hr = directory_search_condition(search, query, condition, FALSE, items);
+            hr = directory_search_condition(search, query, condition, FALSE, cancelled, context, items);
         if (condition)
             ICondition_Release(condition);
         IQuerySolution_Release(solution);
@@ -61,7 +62,15 @@ static HRESULT query_shell_index_as(IQueryParser *parser, DIRECTORY_SEARCH *sear
 static HRESULT query_shell_index(IQueryParser *parser, DIRECTORY_SEARCH *search, PCWSTR query,
                                  IShellItemArray **items)
 {
-    return query_shell_index_as(parser, search, query, query, items);
+    return query_shell_index_as(parser, search, query, query, NULL, NULL, items);
+}
+
+static BOOL cancel_search_on_probe(void *context)
+{
+    unsigned *remaining = context;
+    if (*remaining)
+        --*remaining;
+    return !*remaining;
 }
 
 static BOOL directory_search_test(PCWSTR root, PCWSTR original)
@@ -72,6 +81,7 @@ static BOOL directory_search_test(PCWSTR root, PCWSTR original)
     IQueryParserManager *manager = NULL;
     IQueryParser *parser = NULL;
     PCWSTR exact = L"System.FileName:=\"ТЕСТ.txt\"";
+    unsigned cancel_at_snapshot = 3;
     BOOL moved = FALSE, ok = FALSE;
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED)))
         return FALSE;
@@ -84,13 +94,15 @@ static BOOL directory_search_test(PCWSTR root, PCWSTR original)
         FAILED(IQueryParserManager_CreateLoadedParser(manager, L"SystemIndex", GetUserDefaultUILanguage(),
                                                        &IID_IQueryParser, (void **)&parser)) ||
         FAILED(directory_search_open(root, &search)) ||
+        query_shell_index_as(parser, search, exact, exact, cancel_search_on_probe, &cancel_at_snapshot,
+                             &items) != HRESULT_FROM_WIN32(ERROR_CANCELLED) || items ||
         query_shell_index(parser, search, exact, &items) != S_OK ||
         !shell_results_are(items, original, same_name) ||
         query_shell_index(parser, search, L"System.FileName:~\"тест\"", &items) != E_NOTIMPL ||
         query_shell_index(parser, search, L"System.FileName:=\"тест.txt\" AND System.Size:>1",
                           &items) != E_NOTIMPL ||
         query_shell_index_as(parser, search, exact, L"System.FileName:=\"different.txt\"",
-                             &items) != E_NOTIMPL ||
+                             NULL, NULL, &items) != E_NOTIMPL ||
         !shell_results_are(items, original, same_name))
         goto done;
     IShellItemArray_Release(items);

@@ -11,6 +11,7 @@ param(
     [switch]$CompareAdaptiveTimer,
     [switch]$CheckAdaptiveCompletion,
     [switch]$CheckSearchReplacement,
+    [switch]$CheckIndexCancellation,
     [switch]$CompareSearchIndex,
     [switch]$CheckIndexDirectoryFallback,
     [switch]$CheckIndexRename,
@@ -27,6 +28,9 @@ if ($CompareAdaptiveTimer) {
 }
 if ($CheckAdaptiveCompletion -and (!$CompareAdaptiveTimer -or $CheckSearchReplacement)) {
     throw 'Completion testing requires adaptive timer comparison without query replacement.'
+}
+if ($CheckIndexCancellation -and (!$CompareAdaptiveTimer -or !$CheckSearchReplacement)) {
+    throw 'The index cancellation check requires the adaptive replacement comparison.'
 }
 if ($SearchRename) { $Search = $true }
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
@@ -337,9 +341,20 @@ try {
         } elseif ($CheckSearchReplacement) {
             $earlierName = if ($locationNeedle -eq $originalName) { $unicodeName } else { $originalName }
             $earlierItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $earlierName
+            if ($CheckIndexCancellation) {
+                $cancellationsBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 53,
+                    'stdio.lab.index-cancellations')
+                [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 51, 'stdio.lab.index-pause')
+            }
             $typing = [Diagnostics.Stopwatch]::StartNew()
             $searchValue.SetValue(('System.FileName:="{0}"' -f $earlierName))
-            Start-Sleep -Milliseconds 25
+            if ($CheckIndexCancellation) {
+                [void](Wait-TestValue {
+                    [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 52, 'stdio.lab.index-paused')
+                } 'The earlier indexed query did not reach its cancellation checkpoint.')
+            } else {
+                Start-Sleep -Milliseconds 25
+            }
             $searchValue = (Wait-TestValue {
                 [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $searchEdit)
             }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
@@ -438,6 +453,12 @@ try {
                 ($expectIndex -and $CheckIndexNested -and $indexHits -ne 3) -or
                 ($indexActive -and $CheckIndexDirectoryFallback -and $indexStatus -ne 2147942450)) {
                 throw ('Unexpected stdio index hits ({0}); last lookup returned 0x{1:X8}.' -f $indexHits, $indexStatus)
+            }
+            if ($CheckIndexCancellation) {
+                $cancelled = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 53,
+                    'stdio.lab.index-cancellations') - $cancellationsBefore
+                if ($cancelled -ne 1) { throw "Expected one cancelled indexed query, observed $cancelled." }
+                $result | Add-Member -NotePropertyName IndexCancellations -NotePropertyValue $cancelled
             }
             $result | Add-Member -NotePropertyMembers @{
                 IndexEnabled = $indexActive

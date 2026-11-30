@@ -44,6 +44,7 @@ typedef struct {
     IO_DEVICE device;
     BOOL remove;
     BOOL shallow;
+    BOOL traversal_cancelled;
     PTP_POOL pool;
     PTP_WORK work;
     DELETE_JOB jobs[DELETE_BATCH_SIZE];
@@ -296,6 +297,8 @@ static void walk_directory(WALK *walk, HANDLE directory, unsigned depth, ULONGLO
             if (walk->visitor) {
                 DWORD error = walk->visitor(walk->context, directory, parent, entry);
                 if (error) {
+                    if (error == ERROR_CANCELLED)
+                        walk->traversal_cancelled = TRUE;
                     record_error(result, error);
                     free(buffer);
                     return;
@@ -329,6 +332,10 @@ static void walk_directory(WALK *walk, HANDLE directory, unsigned depth, ULONGLO
             if (!error) {
                 walk_directory(walk, child, depth + 1, ntfs_id(&entry->FileId));
                 CloseHandle(child);
+                if (walk->traversal_cancelled) {
+                    free(buffer);
+                    return;
+                }
             }
             record_error(result, error);
         }
@@ -491,7 +498,7 @@ static DWORD walk_path(const wchar_t *path, BOOL remove, BOOL shallow, DWORD wor
     }
     if (matches)
         *matches = walk.matches;
-    return result->error;
+    return walk.traversal_cancelled ? ERROR_CANCELLED : result->error;
 }
 
 DWORD tree_run(const wchar_t *path, BOOL remove, DWORD workers, TREE_RESULT *result)

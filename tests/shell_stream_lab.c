@@ -455,9 +455,28 @@ static SRWLOCK grep_query_lock = SRWLOCK_INIT;
 static WCHAR grep_root[MAX_PATH], grep_query[EXACT_NAME_LIMIT + 32];
 static DIRECTORY_SEARCH *grep_index;
 static volatile LONG grep_enabled, grep_hits, grep_status;
+static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
 static volatile LONG64 grep_lookup_us;
 static LARGE_INTEGER grep_frequency;
 static LONG grep_query_generation;
+
+typedef struct {
+    LONG generation;
+    unsigned probes;
+} GREP_SEARCH_STATE;
+
+static BOOL grep_cancelled(void *context)
+{
+    GREP_SEARCH_STATE *state = context;
+    if (++state->probes == 3 && InterlockedExchange(&grep_pause_request, FALSE)) {
+        ULONGLONG deadline = GetTickCount64() + 1500;
+        InterlockedExchange(&grep_pause_started, TRUE);
+        while (state->generation == ReadAcquire(&grep_generation) && ReadAcquire(&grep_enabled) &&
+               GetTickCount64() < deadline)
+            Sleep(1);
+    }
+    return state->generation != ReadAcquire(&grep_generation) || !ReadAcquire(&grep_enabled);
+}
 
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
 {
@@ -484,10 +503,14 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
         (!wcscmp(path, grep_root) || path_is_descendant(grep_root, path))) {
         LARGE_INTEGER start, end;
+        GREP_SEARCH_STATE state = { .generation = generation };
         QueryPerformanceCounter(&start);
         HRESULT result = grep_index ? S_OK : directory_search_open(grep_root, &grep_index);
         if (SUCCEEDED(result))
-            result = directory_search_condition(grep_index, text, condition, TRUE, &items);
+            result = directory_search_condition(grep_index, text, condition, TRUE, grep_cancelled,
+                                                &state, &items);
+        if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
+            InterlockedIncrement(&grep_cancelled_searches);
         QueryPerformanceCounter(&end);
         InterlockedExchange64(&grep_lookup_us, (end.QuadPart - start.QuadPart) * 1000000 /
                                                 grep_frequency.QuadPart);
@@ -1310,6 +1333,16 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 36) {
                 SetPropW(message->hwnd, L"stdio.lab.index-lookup-us",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_lookup_us) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 51) {
+                InterlockedExchange(&grep_pause_started, FALSE);
+                InterlockedExchange(&grep_pause_request, TRUE);
+                SetPropW(message->hwnd, L"stdio.lab.index-pause", (HANDLE)(UINT_PTR)1);
+            } else if (message->hwnd == search_window && message->lParam == 52) {
+                SetPropW(message->hwnd, L"stdio.lab.index-paused",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_pause_started) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 53) {
+                SetPropW(message->hwnd, L"stdio.lab.index-cancellations",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_cancelled_searches) + 1));
             } else if (message->hwnd == copy_window && message->lParam == 37) {
                 DWORD result = ERROR_BUSY;
                 if (!ReadAcquire(&copy_active)) {

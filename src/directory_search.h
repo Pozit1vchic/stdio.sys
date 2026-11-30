@@ -3,6 +3,7 @@
 #include <structuredquerycondition.h>
 
 typedef struct DIRECTORY_SEARCH DIRECTORY_SEARCH;
+typedef BOOL (*DIRECTORY_SEARCH_CANCEL)(void *context);
 
 /* One local NTFS scope. Serialize calls on a COM-initialized background thread
    using the process token. Release the scope when its search view closes. */
@@ -13,6 +14,8 @@ void directory_search_close(DIRECTORY_SEARCH *search);
    retain the input term from the Shell parser for that same query. S_FALSE is an empty result.
    Candidate callers may pass a conjunction containing the exact leaf. They
    must apply the full condition to each candidate before publishing results.
-   A failure leaves the output untouched for fallback. The caller owns the array. */
+   A failure leaves the output untouched for fallback. The caller owns the array.
+   The optional cancellation callback runs synchronously on the calling thread. */
 HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
-                                   BOOL candidates_only, IShellItemArray **items);
+                                   BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
+                                   void *context, IShellItemArray **items);

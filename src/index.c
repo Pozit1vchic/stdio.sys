@@ -72,6 +72,9 @@ typedef struct {
     ULONGLONG full_refreshes, refreshed_directories;
     DWORD search_workers;
     BOOL shell_scope;
+    DIRECTORY_SEARCH_CANCEL cancelled;
+    void *cancel_context;
+    unsigned cancel_entries;
     TREE_RESULT totals;
 } INDEX;
 
@@ -80,6 +83,16 @@ struct DIRECTORY_SEARCH {
     wchar_t *path, *prefix;
     BOOL ready;
 };
+
+static BOOL index_cancelled(const INDEX *index)
+{
+    return index->cancelled && index->cancelled(index->cancel_context);
+}
+
+static BOOL cancel_during_visit(INDEX *index)
+{
+    return index->cancelled && !(index->cancel_entries++ & 63) && index_cancelled(index);
+}
 
 /* Only reject ASCII names here. Windows remains responsible for ordinal matching. */
 static DWORD name_signature(const wchar_t *name, DWORD non_ascii)
@@ -493,9 +506,11 @@ static size_t exact_bucket(const INDEX *index, const wchar_t *name)
     return hash & (index->exact_buckets - 1);
 }
 
-static void exact_index_pass(INDEX *index, const INDEX_ENTRY *entries, size_t count, BOOL fill)
+static BOOL exact_index_pass(INDEX *index, const INDEX_ENTRY *entries, size_t count, BOOL fill)
 {
     for (size_t i = 0; i < count; ++i) {
+        if (cancel_during_visit(index))
+            return FALSE;
         const INDEX_ENTRY *entry = &entries[i];
         if (!entry->name || (!index->shell_scope && (entry->attributes & FILE_ATTRIBUTE_DIRECTORY)))
             continue;
@@ -505,6 +520,7 @@ static void exact_index_pass(INDEX *index, const INDEX_ENTRY *entries, size_t co
         else
             ++*offset;
     }
+    return TRUE;
 }
 
 static void build_exact_names(INDEX *index, const INDEX_ENTRY *entries, size_t count)
@@ -531,18 +547,20 @@ static void build_exact_names(INDEX *index, const INDEX_ENTRY *entries, size_t c
         return;
     }
     index->exact_buckets = buckets;
-    exact_index_pass(index, entries, count, FALSE);
-    if (index->shell_scope)
-        exact_index_pass(index, index->entries, index->capacity, FALSE);
+    if (!exact_index_pass(index, entries, count, FALSE) ||
+        (index->shell_scope && !exact_index_pass(index, index->entries, index->capacity, FALSE))) {
+        clear_exact_names(index);
+        return;
+    }
     for (size_t i = 0; i < buckets; ++i) {
         end += index->exact_offsets[i];
         index->exact_offsets[i] = end;
     }
     index->exact_offsets[buckets] = end;
     /* Fill backwards so each exclusive end becomes the bucket's start. */
-    exact_index_pass(index, entries, count, TRUE);
-    if (index->shell_scope)
-        exact_index_pass(index, index->entries, index->capacity, TRUE);
+    if (!exact_index_pass(index, entries, count, TRUE) ||
+        (index->shell_scope && !exact_index_pass(index, index->entries, index->capacity, TRUE)))
+        clear_exact_names(index);
 }
 
 static DWORD search(INDEX *index, wchar_t *mode, wchar_t *value, BOOL count_only)
@@ -706,6 +724,8 @@ static DWORD snapshot_entry(void *context, HANDLE directory, ULONGLONG parent,
 {
     UNREFERENCED_PARAMETER(directory);
     INDEX *index = context;
+    if (cancel_during_visit(index))
+        return ERROR_CANCELLED;
     DWORDLONG id;
     memcpy(&id, entry->FileId.Identifier, sizeof(id));
     if (entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -829,6 +849,8 @@ static DWORD refresh_child_entry(void *context, HANDLE directory, ULONGLONG pare
     UNREFERENCED_PARAMETER(directory);
     DIRECTORY_REFRESH *update = context;
     INDEX *index = update->index;
+    if (cancel_during_visit(index))
+        return ERROR_CANCELLED;
     DWORDLONG id;
     memcpy(&id, entry->FileId.Identifier, sizeof(id));
     if (entry->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -872,6 +894,8 @@ static DWORD refresh_files_in_directory(INDEX *index, DWORDLONG id, wchar_t *pat
             ++known_directories;
     }
     error = tree_snapshot_directory(path, refresh_child_entry, &update, &actual_id, &totals);
+    if (error == ERROR_CANCELLED)
+        return error;
     if (error || actual_id != id || update.directories_seen != known_directories)
         return ERROR_RETRY;
     for (read = 0; read < before; ++read) {
@@ -904,6 +928,8 @@ static DWORD refresh_changed_directories(INDEX *index, DIRECTORY_CHANGES *change
         return ERROR_RETRY;
     /* A size change through one hardlink also affects its other names in the snapshot. */
     for (i = 0; changes->object_count && i < index->file_count; ++i) {
+        if (cancel_during_visit(index))
+            return ERROR_CANCELLED;
         for (j = 0; j < changes->object_count; ++j) {
             if (index->files[i].id == changes->objects[j] &&
                 !add_changed_id(changes->directories, &changes->directory_count, index->files[i].parent))
@@ -928,6 +954,8 @@ static DWORD snapshot_refresh(INDEX *index, BOOL initial)
     unsigned attempt;
     DWORDLONG current_id;
     DWORD current_volume;
+    if (index_cancelled(index))
+        return ERROR_CANCELLED;
     DWORD error = directory_identity(index->watch_path, &current_id, &current_volume);
     if (error)
         return error;
@@ -945,7 +973,10 @@ static DWORD snapshot_refresh(INDEX *index, BOOL initial)
         } else if (!initial) {
             return ERROR_SUCCESS;
         }
-        if (initial || changes.rebuild || refresh_changed_directories(index, &changes)) {
+        error = initial || changes.rebuild ? ERROR_RETRY : refresh_changed_directories(index, &changes);
+        if (error == ERROR_CANCELLED)
+            return error;
+        if (error) {
             clear_entries(index);
             error = tree_snapshot(index->directory, snapshot_entry, index, &index->root, &index->totals);
             if (error)
@@ -1188,11 +1219,17 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     if (!uses_process_token())
         return E_ACCESSDENIED;
     index = &search->index;
+    if (index_cancelled(index))
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     error = snapshot_refresh(index, !search->ready);
     search->ready = !error;
+    if (error == ERROR_CANCELLED)
+        clear_entries(index);
     if (error || !index->watch_pending)
         return HRESULT_FROM_WIN32(error ? error : ERROR_RETRY);
     build_exact_names(index, index->files, index->file_count);
+    if (index_cancelled(index))
+        return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     if ((index->file_count || index->live) && !index->exact_names)
         return E_OUTOFMEMORY;
     if (index->exact_names) {
@@ -1215,6 +1252,10 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
             const INDEX_ENTRY *entry = index->exact_names[i];
             if (CompareStringOrdinal(entry->name, -1, name, -1, TRUE) != CSTR_EQUAL)
                 continue;
+            if (index_cancelled(index)) {
+                hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+                goto done;
+            }
             hr = verified_item_id(index, entry, buffer, &ids[parsed]);
             if (FAILED(hr))
                 goto done;
@@ -1222,6 +1263,8 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
         }
         hr = SHCreateShellItemArrayFromIDLists((UINT)count, (PCIDLIST_ABSOLUTE *)ids, &array);
     }
+    if (SUCCEEDED(hr) && index_cancelled(index))
+        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     if (SUCCEEDED(hr)) {
         DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
         if (state == WAIT_TIMEOUT) {
@@ -1302,7 +1345,8 @@ static BOOL required_exact_name(ICondition *condition, PCWSTR component, size_t 
 }
 
 HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
-                                   BOOL candidates_only, IShellItemArray **items)
+                                   BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
+                                   void *context, IShellItemArray **items)
 {
     PCWSTR component;
     WCHAR name[EXACT_NAME_LIMIT + 1];
@@ -1318,7 +1362,13 @@ HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICond
         return E_NOTIMPL;
     wmemcpy(name, component, name_length);
     name[name_length] = 0;
-    return search_exact_name(search, name, items);
+    search->index.cancelled = cancelled;
+    search->index.cancel_context = context;
+    search->index.cancel_entries = 0;
+    HRESULT hr = search_exact_name(search, name, items);
+    search->index.cancelled = NULL;
+    search->index.cancel_context = NULL;
+    return hr;
 }
 
 DWORD index_console(const wchar_t *drive)
