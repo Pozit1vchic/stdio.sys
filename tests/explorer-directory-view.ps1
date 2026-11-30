@@ -19,7 +19,8 @@ param(
     [switch]$CheckIndexDirectoryFallback,
     [switch]$CheckIndexRename,
     [switch]$CheckIndexNested,
-    [switch]$MeasureIndexConsumption
+    [switch]$MeasureIndexConsumption,
+    [switch]$MeasureViewDelivery
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -70,6 +71,9 @@ if ($MeasureIndexConsumption -and (!$CompareSearchIndex -or $CheckSearchReplacem
     $CheckIndexDirectoryFallback -or $CheckIndexNested)) {
     throw 'Index consumption timing requires a single indexed directory and no query replacement.'
 }
+if ($MeasureViewDelivery -and (!$MeasureIndexConsumption -or $CheckIndexRename)) {
+    throw 'View delivery timing requires a stable, single-result index consumption measurement.'
+}
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
     if (!$CheckSearchFallback -and $Rounds % 2) { throw 'Use an even number of paired search rounds.' }
@@ -101,6 +105,67 @@ public static class ExplorerViewOwner
         if (!GetProcessIoCounters(process, out counters))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         return counters;
+    }
+}
+
+public static class ExplorerFolderView
+{
+    private static readonly Guid BrowserService = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
+    private static readonly Guid ShellBrowser = new Guid("000214E2-0000-0000-C000-000000000046");
+    private static readonly Guid FolderView = new Guid("CDE725B0-CCC9-4519-917E-325D72FAB4CE");
+    private const int QueryActiveShellViewSlot = 15; // IShellBrowser, including IOleWindow.
+    private const int ItemCountSlot = 7;            // IFolderView.
+    private const uint AllViewItems = 2;           // SVGIO_ALLVIEW.
+
+    [DllImport("shlwapi.dll", ExactSpelling = true)]
+    private static extern int IUnknown_QueryService(IntPtr obj, ref Guid service, ref Guid iid, out IntPtr result);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int QueryActiveShellView(IntPtr browser, out IntPtr view);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int CountItems(IntPtr view, uint flags, out int count);
+
+    public static IntPtr Open(object window)
+    {
+        IntPtr unknown = Marshal.GetIUnknownForObject(window);
+        try
+        {
+            var service = BrowserService;
+            var iid = ShellBrowser;
+            IntPtr browser;
+            Marshal.ThrowExceptionForHR(IUnknown_QueryService(unknown, ref service, ref iid, out browser));
+            return browser;
+        }
+        finally { Marshal.Release(unknown); }
+    }
+
+    private static IntPtr Method(IntPtr obj, int slot)
+    {
+        return Marshal.ReadIntPtr(Marshal.ReadIntPtr(obj), slot * IntPtr.Size);
+    }
+
+    public static int ReadItemCount(IntPtr browser)
+    {
+        var query = (QueryActiveShellView)Marshal.GetDelegateForFunctionPointer(
+            Method(browser, QueryActiveShellViewSlot), typeof(QueryActiveShellView));
+        IntPtr shellView;
+        if (query(browser, out shellView) < 0 || shellView == IntPtr.Zero) return -1;
+        try
+        {
+            var iid = FolderView;
+            IntPtr view;
+            if (Marshal.QueryInterface(shellView, ref iid, out view) < 0) return -1;
+            try
+            {
+                var countItems = (CountItems)Marshal.GetDelegateForFunctionPointer(
+                    Method(view, ItemCountSlot), typeof(CountItems));
+                int count;
+                return countItems(view, AllViewItems, out count) < 0 ? -1 : count;
+            }
+            finally { Marshal.Release(view); }
+        }
+        finally { Marshal.Release(shellView); }
     }
 }
 "@
@@ -145,6 +210,7 @@ $searchEdit = New-Condition ([Windows.Automation.AutomationElement]::AutomationI
 $listPane = New-Condition ([Windows.Automation.AutomationElement]::AutomationIdProperty) 'listview'
 $expectedCount = if ($Search) { 1 } else { $FileCount }
 $view = $null
+$folderBrowser = [IntPtr]::Zero
 $labReady = $false
 $unicodeName = 'fixture-00000 - ' + [char]0x041B + [char]0x0435 + [char]0x0441 + '.bin'
 
@@ -194,6 +260,7 @@ try {
     $openProcesses = @(Get-Process explorer | Select-Object -ExpandProperty Id)
     Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$control`""
     $view = Wait-TestValue { Find-TestWindow $shell $control }
+    if ($MeasureViewDelivery) { $folderBrowser = [ExplorerFolderView]::Open($view) }
     $window = [IntPtr]$view.HWND
     [uint32]$owner = 0
     [void][ExplorerViewOwner]::GetWindowThreadProcessId($window, [ref]$owner)
@@ -388,17 +455,26 @@ try {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $inputTick = [Diagnostics.Stopwatch]::GetTimestamp()
         if ($Search) { $searchValue.SetValue($searchText) } else { $view.Navigate2($target) }
-        $sample = @{ First = $null }
+        $sample = @{ First = $null; View = $null; ViewProbe = $null; UiProbe = $null }
         $total = Wait-TestValue {
             if (!$Search -and $view.Document.Folder.Self.Path -ne $target) { return }
             if ($Search -and !([string]$view.LocationName).Contains($locationNeedle)) { return }
+            if ($MeasureViewDelivery -and $null -eq $sample.View) {
+                $probeStart = $clock.Elapsed.TotalMilliseconds
+                if ([ExplorerFolderView]::ReadItemCount($folderBrowser) -eq $expectedCount) {
+                    $sample.View = $clock.Elapsed.TotalMilliseconds
+                    $sample.ViewProbe = $sample.View - $probeStart
+                }
+            }
+            if ($MeasureViewDelivery) { $probeStart = $clock.Elapsed.TotalMilliseconds }
             $ui = [Windows.Automation.AutomationElement]::FromHandle($window)
             try {
                 $list = $ui.FindFirst($scope, $listPane)
                 if ($null -eq $sample.First -and $list -and $list.FindFirst($scope, $expectedItem)) {
                     $sample.First = $clock.Elapsed.TotalMilliseconds
+                    if ($MeasureViewDelivery) { $sample.UiProbe = $sample.First - $probeStart }
                 }
-                if ($null -eq $sample.First) { return }
+                if ($null -eq $sample.First -or ($MeasureViewDelivery -and $null -eq $sample.View)) { return }
                 $group = $ui.FindFirst($scope, $statusGroup)
                 $value = if ($group) { $group.FindFirst($scope, $statusValue) }
                 if ($value -and ($value.Current.Name -replace '[^0-9]', '') -eq [string]$expectedCount) {
@@ -509,6 +585,20 @@ try {
                     }
                     $readyToNext = [Math]::Round($nextMs - $readyMs, 2)
                     $nextToItem = [Math]::Round($sample.First - $nextMs, 2)
+                    if ($MeasureViewDelivery) {
+                        if ($sample.View -lt $nextMs) {
+                            throw 'The active view reported its item count before the indexed item was delivered.'
+                        }
+                        $nextToView = [Math]::Round($sample.View - $nextMs, 2)
+                    }
+                }
+            }
+            if ($MeasureViewDelivery) {
+                $result | Add-Member -NotePropertyMembers @{
+                    ViewItemCountMs = [Math]::Round($sample.View, 2)
+                    ViewCountProbeMs = [Math]::Round($sample.ViewProbe, 2)
+                    UiItemProbeMs = [Math]::Round($sample.UiProbe, 2)
+                    IndexFirstNextToViewCountMs = $(if ($indexHits -eq 1) { $nextToView })
                 }
             }
             if ($MeasureIndexConsumption) {
@@ -593,6 +683,7 @@ try {
             $labCleanupError = $_
         }
     }
+    if ($folderBrowser -ne [IntPtr]::Zero) { [void][Runtime.InteropServices.Marshal]::Release($folderBrowser) }
     if ($view) { $view.Quit() }
     if ([IO.Directory]::Exists($target)) {
         if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
