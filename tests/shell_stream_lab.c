@@ -237,6 +237,9 @@ static volatile LONG search_timer_delay, search_timer_hits;
 static _Thread_local UINT search_notify_delay;
 static ULONGLONG search_previous_edit;
 static BOOL search_previous_complete;
+static BOOL search_fast_closure;
+static WCHAR search_incomplete_text[EXACT_NAME_LIMIT + 32];
+static size_t search_incomplete_length;
 static volatile LONG search_adaptive;
 static volatile LONG search_timer_last;
 static volatile LONG grep_generation;
@@ -539,12 +542,23 @@ static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD fla
         ULONGLONG now = GetTickCount64();
         ULONGLONG gap = search_previous_edit ? now - search_previous_edit : MAXULONGLONG;
         if (complete) {
-            if (gap < 150)
-                search_notify_delay = 100;
-            else if (search_previous_edit && !search_previous_complete && gap <= 400)
+            if (gap < 150) {
+                size_t length = wcslen(text);
+                BOOL closed_quote = search_fast_closure && search_incomplete_length && length == search_incomplete_length + 1 &&
+                    text[length - 1] == L'"' && !wmemcmp(text, search_incomplete_text, search_incomplete_length);
+                search_notify_delay = closed_quote ? 50 : 100;
+            } else if (search_previous_edit && !search_previous_complete && gap <= 400)
                 search_notify_delay = 10;
             else
                 search_notify_delay = 50;
+        }
+        search_incomplete_length = 0;
+        if (search_fast_closure && !complete && text) {
+            size_t length = wcsnlen_s(text, ARRAYSIZE(search_incomplete_text));
+            if (length < ARRAYSIZE(search_incomplete_text)) {
+                wmemcpy(search_incomplete_text, text, length);
+                search_incomplete_length = length;
+            }
         }
         search_previous_edit = now;
         search_previous_complete = complete;
@@ -1310,13 +1324,15 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 SetPropW(message->hwnd, L"stdio.lab.search-install", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window &&
                        (message->lParam == 16 || message->lParam == 17 || message->lParam == 29 ||
-                        message->lParam == 49)) {
+                        message->lParam == 49 || message->lParam == 69)) {
                 InterlockedExchange(&search_timer_delay, message->lParam == 16 ? 100 :
                                                          message->lParam == 29 ? 10 : 0);
                 search_previous_edit = 0;
                 search_previous_complete = FALSE;
+                search_incomplete_length = 0;
+                search_fast_closure = message->lParam == 49;
                 InterlockedExchange(&search_timer_last, 0);
-                InterlockedExchange(&search_adaptive, message->lParam == 49);
+                InterlockedExchange(&search_adaptive, message->lParam == 49 || message->lParam == 69);
                 SetPropW(message->hwnd, L"stdio.lab.search-mode", (HANDLE)(UINT_PTR)1);
             } else if (message->hwnd == search_window && message->lParam == 18) {
                 SetPropW(message->hwnd, L"stdio.lab.search-hits",

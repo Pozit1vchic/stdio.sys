@@ -9,8 +9,11 @@ param(
     [switch]$CheckSearchFallback,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
+    [switch]$CompareFastClosure,
     [switch]$CheckAdaptiveCompletion,
+    [ValidateRange(10, 400)][int]$CompletionDelayMs = 220,
     [switch]$CheckSearchReplacement,
+    [switch]$CompleteEarlierSearch,
     [switch]$CheckIndexCancellation,
     [switch]$CompareSearchIndex,
     [switch]$CheckIndexDirectoryFallback,
@@ -29,6 +32,12 @@ if ($CompareAdaptiveTimer) {
 }
 if ($CheckAdaptiveCompletion -and (!$CompareAdaptiveTimer -or $CheckSearchReplacement)) {
     throw 'Completion testing requires adaptive timer comparison without query replacement.'
+}
+if ($CompareFastClosure -and (!$CompareAdaptiveTimer -or (!$CheckAdaptiveCompletion -and !$CompleteEarlierSearch))) {
+    throw 'Fast closure comparison requires a closing-quote scenario and adaptive timing.'
+}
+if ($CompleteEarlierSearch -and (!$CompareAdaptiveTimer -or !$CheckSearchReplacement -or $CheckIndexCancellation)) {
+    throw 'Earlier query completion requires adaptive query replacement without the artificial pause.'
 }
 if ($CheckIndexCancellation -and (!$CompareAdaptiveTimer -or !$CheckSearchReplacement)) {
     throw 'The index cancellation check requires the adaptive replacement comparison.'
@@ -325,7 +334,9 @@ try {
                 [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $indexCommand, 'stdio.lab.index-mode')
                 $indexBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits')
             }
-            $command = if ($CompareShortTimer) {
+            $command = if ($CompareFastClosure) {
+                if ($active) { 49 } else { 69 }
+            } elseif ($CompareShortTimer) {
                 if ($active -and $CompareAdaptiveTimer) { 49 } elseif ($active) { 29 } else { 16 }
             } elseif ($active) { 16 } else { 17 }
             [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $command, 'stdio.lab.search-mode')
@@ -338,7 +349,7 @@ try {
         if ($CheckAdaptiveCompletion) {
             $typing = [Diagnostics.Stopwatch]::StartNew()
             $searchValue.SetValue($searchText.Substring(0, $searchText.Length - 1))
-            Start-Sleep -Milliseconds 220
+            Start-Sleep -Milliseconds $CompletionDelayMs
             $searchValue = (Wait-TestValue {
                 [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $searchEdit)
             }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
@@ -346,13 +357,21 @@ try {
         } elseif ($CheckSearchReplacement) {
             $earlierName = if ($locationNeedle -eq $originalName) { $unicodeName } else { $originalName }
             $earlierItem = New-Condition ([Windows.Automation.AutomationElement]::NameProperty) $earlierName
+            $earlierText = 'System.FileName:="{0}"' -f $earlierName
+            if ($CompleteEarlierSearch) {
+                $searchValue.SetValue($earlierText.Substring(0, $earlierText.Length - 1))
+                Start-Sleep -Milliseconds $CompletionDelayMs
+                $searchValue = (Wait-TestValue {
+                    [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $searchEdit)
+                }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+            }
             if ($CheckIndexCancellation) {
                 $cancellationsBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 53,
                     'stdio.lab.index-cancellations')
                 [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 51, 'stdio.lab.index-pause')
             }
             $typing = [Diagnostics.Stopwatch]::StartNew()
-            $searchValue.SetValue(('System.FileName:="{0}"' -f $earlierName))
+            $searchValue.SetValue($earlierText)
             if ($CheckIndexCancellation) {
                 [void](Wait-TestValue {
                     [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 52, 'stdio.lab.index-paused')
@@ -434,7 +453,9 @@ try {
                 throw "Unexpected number of search timer adjustments: $hits."
             }
             $result | Add-Member -NotePropertyMembers @{
-                SearchTimerMode = $(if ($CompareShortTimer) {
+                SearchTimerMode = $(if ($CompareFastClosure) {
+                    if ($active) { 'FastClosure' } else { 'PriorAdaptive' }
+                } elseif ($CompareShortTimer) {
                     if ($active -and $CompareAdaptiveTimer) { 'Adaptive' }
                     elseif ($active) { '10ms' } else { '100ms' }
                 } elseif ($active) { 'Adjusted' } else { 'PassThrough' })
@@ -444,7 +465,7 @@ try {
             }
             if ($CompareAdaptiveTimer) {
                 $delay = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 50, 'stdio.lab.search-delay')
-                if ($delay -notin 10,50,100 -or (!$active -and $delay -ne 100)) {
+                if ($delay -notin 10,50,100 -or (!$CompareFastClosure -and !$active -and $delay -ne 100)) {
                     throw "Unexpected negotiated search timer delay: $delay."
                 }
                 $result | Add-Member -NotePropertyName TimerLastDelayMs -NotePropertyValue $delay
