@@ -779,7 +779,7 @@ static DWORD install_search_index(ATOM path)
 }
 
 typedef HRESULT (WINAPI *NATIVE_COPY)(PCWSTR, PCWSTR, COPYFILE2_EXTENDED_PARAMETERS *);
-enum { COPY_CALL = 0x34AE60, COPY_SLOT = 0x6E50D8 };
+enum { COPY_CALL = 0x34AE60, COPY_SLOT = 0x6E50D8, COPY_PROGRESS_RVA = 0x203670 };
 static const BYTE copy_code[] = {0x48, 0xFF, 0x15, 0x71, 0xA2, 0x39, 0x00};
 static NATIVE_COPY native_copy;
 static BYTE *copy_call;
@@ -789,6 +789,8 @@ static DWORD copy_ui_thread;
 static volatile LONG copy_enabled, copy_accounted, copy_active;
 static volatile LONG64 copy_finished;
 static volatile LONG copy_profile, copy_profile_peak;
+static volatile LONG copy_observe_progress, copy_progress_calls, copy_progress_other_thread, copy_progress_chunk_starts;
+static volatile LONG copy_progress_unexpected;
 static volatile LONG64 copy_profile_first, copy_profile_ticks;
 static volatile LONG64 copy_queue_ticks, copy_queue_finished, copy_item_ticks;
 static volatile LONG copy_queue_count, copy_item_count;
@@ -797,6 +799,32 @@ static _Thread_local struct {
     wchar_t root[MAX_PATH];
     IO_DEVICE device;
 } copy_scope;
+
+typedef struct {
+    PCOPYFILE2_PROGRESS_ROUTINE callback;
+    void *context;
+    DWORD thread;
+} COPY_PROGRESS_PROBE;
+
+static COPYFILE2_MESSAGE_ACTION CALLBACK probe_copy_progress(const COPYFILE2_MESSAGE *message, void *context)
+{
+    const COPY_PROGRESS_PROBE *probe = context;
+    DWORD last = GetLastError();
+    BOOL start = message->Type == COPYFILE2_CALLBACK_CHUNK_STARTED;
+    InterlockedIncrement(&copy_progress_calls);
+    if (GetCurrentThreadId() != probe->thread)
+        InterlockedIncrement(&copy_progress_other_thread);
+    if (start)
+        InterlockedIncrement(&copy_progress_chunk_starts);
+    SetLastError(last);
+    COPYFILE2_MESSAGE_ACTION action = probe->callback(message, probe->context);
+    if (start && action != COPYFILE2_PROGRESS_CONTINUE) {
+        last = GetLastError();
+        InterlockedIncrement(&copy_progress_unexpected);
+        SetLastError(last);
+    }
+    return action;
+}
 
 static BOOL copy_fixture_device(PCWSTR source, PCWSTR destination, IO_DEVICE *device)
 {
@@ -826,6 +854,8 @@ static HRESULT WINAPI account_copy(PCWSTR source, PCWSTR destination, COPYFILE2_
     LARGE_INTEGER start = {0}, now;
     BOOL profile;
     LONG active;
+    COPYFILE2_EXTENDED_PARAMETERS traced;
+    COPY_PROGRESS_PROBE probe;
     DWORD last = GetLastError();
     if (!ReadAcquire(&copy_enabled) || GetCurrentThreadId() == copy_ui_thread || !source || !destination ||
         !copy_fixture_device(source, destination, &device)) {
@@ -834,6 +864,15 @@ static HRESULT WINAPI account_copy(PCWSTR source, PCWSTR destination, COPYFILE2_
     }
     io_budget_account_native(&permit, device, device);
     active = InterlockedIncrement(&copy_active);
+    if (ReadAcquire(&copy_observe_progress) && parameters && parameters->dwSize == sizeof(traced) &&
+        (BYTE *)(uintptr_t)parameters->pProgressRoutine == copy_call - COPY_CALL + COPY_PROGRESS_RVA) {
+        probe = (COPY_PROGRESS_PROBE){parameters->pProgressRoutine, parameters->pvCallbackContext,
+                                     GetCurrentThreadId()};
+        traced = *parameters;
+        traced.pProgressRoutine = probe_copy_progress;
+        traced.pvCallbackContext = &probe;
+        parameters = &traced;
+    }
     profile = ReadAcquire(&copy_profile);
     if (profile) {
         LONG peak = ReadAcquire(&copy_profile_peak);
@@ -1019,6 +1058,7 @@ static DWORD remove_copy_accounting(void)
     int32_t current, stock_operand;
     InterlockedExchange(&copy_enabled, FALSE);
     InterlockedExchange(&copy_profile, FALSE);
+    InterlockedExchange(&copy_observe_progress, FALSE);
     DWORD profile_error = remove_copy_profile_sites();
     if (!memcmp(copy_call, copy_code, sizeof(copy_code)))
         return profile_error;
@@ -1384,6 +1424,29 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == copy_window && message->lParam == 56) {
                 SetPropW(message->hwnd, L"stdio.lab.copy-queue-finished",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&copy_queue_finished) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 57) {
+                DWORD result = ERROR_BUSY;
+                if (!ReadAcquire(&copy_active)) {
+                    InterlockedExchange(&copy_progress_calls, 0);
+                    InterlockedExchange(&copy_progress_other_thread, 0);
+                    InterlockedExchange(&copy_progress_chunk_starts, 0);
+                    InterlockedExchange(&copy_progress_unexpected, 0);
+                    InterlockedExchange(&copy_observe_progress, TRUE);
+                    result = ERROR_SUCCESS;
+                }
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-mode", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 59) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-calls",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_calls) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 60) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-other-thread",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_other_thread) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 61) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-start",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_chunk_starts) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 62) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-unexpected",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_unexpected) + 1));
             }
         }
     }

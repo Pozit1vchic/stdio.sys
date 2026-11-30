@@ -8,6 +8,7 @@ param(
     [switch]$KeyboardShortcuts,
     [switch]$CompareKeyboardShortcuts,
     [switch]$CheckCopyMetadata,
+    [switch]$ObserveCopyProgress,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
     [switch]$ProfileCopyPhases,
@@ -26,6 +27,9 @@ if ($CompareKeyboardShortcuts -and ($KeyboardShortcuts -or $Rounds % 4)) {
 }
 if ($CheckCopyMetadata -and (!$KeyboardShortcuts -or $SourceBuildDirectory)) {
     throw 'The metadata control requires keyboard copy within the isolated NTFS fixture.'
+}
+if ($ObserveCopyProgress -and !$ProfileCopyPhases) {
+    throw 'Progress observation requires phase profiling.'
 }
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
 if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies to transfers only.' }
@@ -577,6 +581,11 @@ try {
                     'stdio.lab.copy-profile-reset')
                 if ($reset) { throw "The copy profiler could not reset, Win32 error $reset." }
             }
+            if ($ObserveCopyProgress) {
+                $reset = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 57,
+                    'stdio.lab.copy-progress-mode')
+                if ($reset) { throw "The copy progress probe could not reset, Win32 error $reset." }
+            }
             $started = [DateTime]::UtcNow
             $watch = [Diagnostics.Stopwatch]::StartNew()
             $submittedTick = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -663,6 +672,24 @@ try {
             }
             if ($CheckCopyMetadata) {
                 $result | Add-Member -NotePropertyName CopyMetadataVerified -NotePropertyValue $true
+            }
+            if ($ObserveCopyProgress) {
+                $callbacks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 59,
+                    'stdio.lab.copy-progress-calls')
+                $otherThread = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 60,
+                    'stdio.lab.copy-progress-other-thread')
+                $chunkStarts = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 61,
+                    'stdio.lab.copy-progress-start')
+                $unexpected = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 62,
+                    'stdio.lab.copy-progress-unexpected')
+                if ($callbacks -lt $FileCount -or $unexpected) {
+                    throw "Unexpected copy progress sample: $callbacks callbacks, $unexpected non-continue actions."
+                }
+                $result | Add-Member -NotePropertyMembers @{
+                    CopyProgressCalls = $callbacks
+                    CopyProgressOtherThread = $otherThread
+                    CopyProgressChunkStarts = $chunkStarts
+                }
             }
             if ($ProfileCopyPhases) {
                 $first = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 38,
