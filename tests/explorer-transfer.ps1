@@ -10,6 +10,7 @@ param(
     [switch]$CheckCopyMetadata,
     [switch]$ObserveCopyProgress,
     [switch]$CheckCopyCancellation,
+    [switch]$CompareClipboardParents,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
     [switch]$ProfileCopyPhases,
@@ -34,6 +35,10 @@ if ($ObserveCopyProgress -and !$ProfileCopyPhases) {
 }
 if ($CheckCopyCancellation -and (!$ObserveCopyProgress -or !$KeyboardShortcuts -or $FileCount -lt 128)) {
     throw 'Cancellation requires keyboard copy with progress observation and at least 128 test files.'
+}
+if ($CompareClipboardParents -and (!$CheckCopyMetadata -or !$ProfileCopyPhases -or
+    $CheckCopyCancellation -or $FileCount % 2 -or $Rounds % 4)) {
+    throw 'Clipboard parent comparison requires phase profiling, metadata checks and balanced rounds.'
 }
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
 if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies to transfers only.' }
@@ -245,11 +250,28 @@ function Set-TransferClipboard($Item, [string[]]$Paths, [string]$Verb, [switch]$
     Wait-TransferClipboard $priorSequence $Paths $Verb
 }
 
-function Open-KeyboardFolder([string]$Path) {
+function Test-KeyboardLocation([string]$Path, [switch]$Search) {
+    if (!$Search) { return $view.Document.Folder.Self.Path -eq $Path }
+    $location = [string]$view.Document.Folder.Self.Path
+    return $location.Contains([IO.Path]::GetFileName($Path)) -and $location.Contains($copySearchQuery)
+}
+
+function Open-KeyboardFolder([string]$Path, [switch]$Search, [int]$ExpectedItems) {
     $view.Navigate2($Path)
     $window = [IntPtr]$view.HWND
+    if ($Search) {
+        $searchCondition = New-Object Windows.Automation.PropertyCondition(
+            [Windows.Automation.AutomationElement]::AutomationIdProperty, 'SearchEditBox')
+        $box = Wait-Observed {
+            if ($view.Busy -or !(Test-KeyboardLocation $Path)) { return }
+            $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
+            $rootElement.FindFirst('Descendants', $searchCondition)
+        } 'Explorer did not open the fixture search box.'
+        $box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($copySearchQuery)
+    }
     [void](Wait-Observed {
-        if ($view.Busy -or $view.Document.Folder.Self.Path -ne $Path) { return }
+        if ($view.Busy -or !(Test-KeyboardLocation $Path -Search:$Search) -or
+            ($Search -and $view.Document.Folder.Items().Count -ne $ExpectedItems)) { return }
         try {
             $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
             $list = $rootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $keyboardListCondition)
@@ -261,15 +283,17 @@ function Open-KeyboardFolder([string]$Path) {
     } "Explorer did not open the keyboard fixture: $Path")
 }
 
-function Send-TransferShortcut([string]$Path, [char]$Key) {
+function Send-TransferShortcut([string]$Path, [char]$Key, [switch]$Search) {
     $window = [IntPtr]$view.HWND
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
     [void](Wait-Observed {
         [uint32]$actual = 0
         [void][TransferProbe]::GetWindowThreadProcessId($window, [ref]$actual)
-        if ($actual -ne $owner -or $view.Document.Folder.Self.Path -ne $Path -or
-            [TransferProbe]::GetForegroundWindow() -ne $window) {
-            throw "The isolated Explorer window lost focus or changed folders before Ctrl+$Key."
+        if ($actual -ne $owner -or [TransferProbe]::GetForegroundWindow() -ne $window) {
+            throw "The isolated Explorer window lost focus before Ctrl+$Key."
+        }
+        if (!(Test-KeyboardLocation $Path -Search:$Search)) {
+            throw "The isolated Explorer window changed folders before Ctrl+$Key."
         }
         try {
             $element = [Windows.Automation.AutomationElement]::FocusedElement
@@ -331,6 +355,7 @@ $clipboard = $null
 $clipboardSequence = $null
 $labReady = $false
 $payloadSize = 65536
+$copySearchQuery = 'System.FileExtension:=".bin"'
 if ($KeyboardShortcuts -or $CompareKeyboardShortcuts) {
     $keyboardListCondition = New-Object Windows.Automation.PropertyCondition(
         [Windows.Automation.AutomationElement]::AutomationIdProperty, 'listview')
@@ -546,7 +571,8 @@ try {
             if ($labReady) {
                 $before = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21, 'stdio.lab.copy-accounted')
             }
-            $fixtureName = if ($CheckCopyCancellation) { 'stdio-cancel-' + [guid]::NewGuid().ToString('N') }
+            $fixtureName = if ($CompareClipboardParents) { 'stdio-copy-search-' + [guid]::NewGuid().ToString('N') }
+                           elseif ($CheckCopyCancellation) { 'stdio-cancel-' + [guid]::NewGuid().ToString('N') }
                            else { "$transfer-$round" }
             $source = Join-Path $sourceRoot $fixtureName
             $output = Join-Path $target $fixtureName
@@ -561,13 +587,26 @@ try {
                 Set-FixtureInheritance $source $sourceAclIdentity
                 Set-FixtureInheritance $output $destinationAclIdentity
             }
+            $secondParent = $source
+            if ($CompareClipboardParents) {
+                $reverse = [Math]::Floor(($round - 1) / 4) % 2 -eq 1
+                $mixedParents = ($round % 4 -in 2,3) -xor $reverse
+                if ($mixedParents) {
+                    $secondParent = Join-Path $source 'second-parent'
+                    [void][IO.Directory]::CreateDirectory($secondParent)
+                    Set-FixtureInheritance $secondParent $sourceAclIdentity
+                }
+                $clipboardPaths = [Collections.Specialized.StringCollection]::new()
+            }
             $expectedHashes = @{}
             $paths = for ($i = 0; $i -lt $FileCount; $i++) {
                 $name = '{0:d4}.bin' -f $i
-                $sourcePath = Join-Path $source $name
+                $fileParent = if ($i -lt ($FileCount / 2)) { $source } else { $secondParent }
+                $sourcePath = Join-Path $fileParent $name
                 if ($FlatSelection) { [BitConverter]::GetBytes($i).CopyTo($bytes, 0) }
                 [IO.File]::WriteAllBytes($sourcePath, $bytes)
                 if ($FlatSelection) { $expectedHashes[$name] = (Get-FileHash -LiteralPath $sourcePath).Hash }
+                if ($CompareClipboardParents) { [void]$clipboardPaths.Add($sourcePath) }
                 Join-Path $output $name
             }
             $firstSource = Join-Path $source '0000.bin'
@@ -590,14 +629,15 @@ try {
                     throw 'The clipboard changed outside the test.'
                 }
                 if ($useKeyboard) {
-                    Open-KeyboardFolder $source
+                    Open-KeyboardFolder $source -Search:$CompareClipboardParents -ExpectedItems $FileCount
                     $priorSequence = [TransferProbe]::GetClipboardSequenceNumber()
-                    Send-TransferShortcut $source 'A'
+                    Send-TransferShortcut $source 'A' -Search:$CompareClipboardParents
                     [void](Wait-Observed {
                         $view.Document.SelectedItems().Count -eq $FileCount
                     } 'Explorer did not select the complete fixture.')
-                    Send-TransferShortcut $source 'C'
-                    $keyboardPaths = [IO.Directory]::GetFiles($source)
+                    Send-TransferShortcut $source 'C' -Search:$CompareClipboardParents
+                    $keyboardPaths = if ($CompareClipboardParents) { [string[]]@($clipboardPaths) }
+                                     else { [IO.Directory]::GetFiles($source) }
                     $clipboardSequence = Wait-TransferClipboard $priorSequence $keyboardPaths 'Ctrl+C'
                     Open-KeyboardFolder $output
                     $clipboardSequence = Wait-TransferClipboard $clipboardSequence $keyboardPaths 'Ctrl+V' -ConfirmExisting
@@ -717,8 +757,10 @@ try {
                     throw 'The copy did not inherit the destination ACL independently of the source ACL.'
                 }
             }
-            if ($transfer -eq 'Copy' -and [IO.Directory]::GetFiles($source).Count -ne $FileCount) {
-                throw 'Copy changed the source tree.'
+            if ($transfer -eq 'Copy') {
+                $sourceCount = [IO.Directory]::GetFiles($source).Count
+                if ($source -ne $secondParent) { $sourceCount += [IO.Directory]::GetFiles($secondParent).Count }
+                if ($sourceCount -ne $FileCount) { throw 'Copy changed the source tree.' }
             }
             if ($clipboard -and $transfer -eq 'Move' -and
                 [TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
@@ -753,6 +795,12 @@ try {
             }
             if ($CheckCopyMetadata) {
                 $result | Add-Member -NotePropertyName CopyMetadataVerified -NotePropertyValue $true
+            }
+            if ($CompareClipboardParents) {
+                $result | Add-Member -NotePropertyMembers @{
+                    SourceParents = 1 + [int]$mixedParents
+                    CopyFromSearchResults = $true
+                }
             }
             if ($ObserveCopyProgress) {
                 $callbacks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 59,
