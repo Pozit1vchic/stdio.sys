@@ -7,6 +7,7 @@ param(
     [switch]$ClipboardVerbs,
     [switch]$KeyboardShortcuts,
     [switch]$CompareKeyboardShortcuts,
+    [switch]$CheckCopyMetadata,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
     [switch]$ProfileCopyPhases,
@@ -22,6 +23,9 @@ if (($KeyboardShortcuts -or $CompareKeyboardShortcuts) -and
 }
 if ($CompareKeyboardShortcuts -and ($KeyboardShortcuts -or $Rounds % 4)) {
     throw 'The keyboard comparison requires a multiple of four rounds.'
+}
+if ($CheckCopyMetadata -and (!$KeyboardShortcuts -or $SourceBuildDirectory)) {
+    throw 'The metadata control requires keyboard copy within the isolated NTFS fixture.'
 }
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
 if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies to transfers only.' }
@@ -190,6 +194,26 @@ function Wait-Observed([scriptblock]$Read, [string]$Message) {
         Start-Sleep -Milliseconds 10
     } while ($deadline.ElapsedMilliseconds -lt 15000)
     throw $Message
+}
+
+function Set-FixtureInheritance([string]$Path, [Security.Principal.SecurityIdentifier]$Identity) {
+    $acl = Get-Acl -LiteralPath $Path
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($Identity, 'ReadAttributes',
+        'ObjectInherit', 'InheritOnly', 'Allow')
+    $acl.AddAccessRule($rule)
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Test-FixtureAccessRule([string]$Path, [Security.Principal.SecurityIdentifier]$Identity,
+                                [switch]$IncludeExplicit) {
+    foreach ($rule in (Get-Acl -LiteralPath $Path).GetAccessRules([bool]$IncludeExplicit, $true,
+        [Security.Principal.SecurityIdentifier])) {
+        if ($rule.IdentityReference -eq $Identity -and $rule.AccessControlType -eq 'Allow' -and
+            ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::ReadAttributes)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Wait-TransferClipboard([uint32]$PriorSequence, [string[]]$Paths, [string]$Action,
@@ -458,6 +482,12 @@ try {
         }
         return
     }
+    if ($CheckCopyMetadata) {
+        $metadataFiles = [Collections.Generic.List[string]]::new()
+        $sourceAclIdentity = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-13744-34861-159834-1010')
+        $destinationAclIdentity = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-13744-34861-159834-1011')
+        $zone = "[ZoneTransfer]`r`nZoneId=3`r`n"
+    }
     $operations = if ($Operation -eq 'Both') { @('Copy', 'Move') } else { @($Operation) }
     $operations = @($operations)
     if ($ClipboardVerbs) { $clipboard = [TransferProbe+ClipboardBackup]::new() }
@@ -482,6 +512,10 @@ try {
                 $pasteFolder = $destination.ParseName([IO.Path]::GetFileName($output)).GetFolder
                 if (!$pasteFolder) { throw 'The flat destination did not resolve in Explorer.' }
             }
+            if ($CheckCopyMetadata) {
+                Set-FixtureInheritance $source $sourceAclIdentity
+                Set-FixtureInheritance $output $destinationAclIdentity
+            }
             $expectedHashes = @{}
             $paths = for ($i = 0; $i -lt $FileCount; $i++) {
                 $name = '{0:d4}.bin' -f $i
@@ -495,6 +529,16 @@ try {
             $sourceId = [TransferProbe]::Identity($firstSource)
             $expectedHash = (Get-FileHash -LiteralPath $firstSource).Hash
             Set-Content -LiteralPath $firstSource -Stream stdio-test -Value 'native-transfer' -NoNewline
+            if ($CheckCopyMetadata) {
+                if (!(Test-FixtureAccessRule $firstSource $sourceAclIdentity)) {
+                    throw 'The source did not inherit its test ACL.'
+                }
+                Set-Content -LiteralPath $firstSource -Stream Zone.Identifier -Value $zone -NoNewline
+                $metadataFiles.Add($firstSource)
+                $metadataFiles.Add($paths[0])
+                [IO.File]::SetAttributes($firstSource,
+                    [IO.File]::GetAttributes($firstSource) -bor [IO.FileAttributes]::ReadOnly)
+            }
             if ($clipboard) {
                 if ($null -ne $clipboardSequence -and
                     [TransferProbe]::GetClipboardSequenceNumber() -ne $clipboardSequence) {
@@ -570,6 +614,19 @@ try {
             if ((Get-Content -LiteralPath $paths[0] -Stream stdio-test -Raw) -ne 'native-transfer') {
                 throw "Alternate data stream did not survive $transfer."
             }
+            if ($CheckCopyMetadata) {
+                foreach ($path in $firstSource, $paths[0]) {
+                    if ((Get-Content -LiteralPath $path -Stream Zone.Identifier -Raw) -ne $zone -or
+                        !([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReadOnly)) {
+                        throw "Unexpected zone or read-only attribute after copy: $path"
+                    }
+                }
+                if (!(Test-FixtureAccessRule $firstSource $sourceAclIdentity) -or
+                    !(Test-FixtureAccessRule $paths[0] $destinationAclIdentity) -or
+                    (Test-FixtureAccessRule $paths[0] $sourceAclIdentity -IncludeExplicit)) {
+                    throw 'The copy did not inherit the destination ACL independently of the source ACL.'
+                }
+            }
             if ($transfer -eq 'Copy' -and [IO.Directory]::GetFiles($source).Count -ne $FileCount) {
                 throw 'Copy changed the source tree.'
             }
@@ -604,6 +661,9 @@ try {
                 PrivateBytes = $explorer.PrivateMemorySize64
                 AccountedNativeCalls = $accounted
             }
+            if ($CheckCopyMetadata) {
+                $result | Add-Member -NotePropertyName CopyMetadataVerified -NotePropertyValue $true
+            }
             if ($ProfileCopyPhases) {
                 $first = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 38,
                     'stdio.lab.copy-profile-first')
@@ -615,13 +675,16 @@ try {
                     'stdio.lab.copy-profile-peak')
                 $queueTicks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 42,
                     'stdio.lab.copy-queue-ticks')
+                $queueEnd = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 56,
+                    'stdio.lab.copy-queue-finished')
                 $itemTicks = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 43,
                     'stdio.lab.copy-item-ticks')
                 $queues = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 44,
                     'stdio.lab.copy-queue-count')
                 $items = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 45,
                     'stdio.lab.copy-item-count')
-                if (!$peak -or $first -lt $submittedTick -or $last -lt $first -or $sum -le 0) {
+                if (!$peak -or $queueEnd -lt $submittedTick -or $first -lt $submittedTick -or
+                    $last -lt $first -or $sum -le 0) {
                     throw 'Explorer returned invalid copy phase counters.'
                 }
                 if ($items -ne $FileCount -or $queues -ne 1 -or $itemTicks -lt $sum) {
@@ -634,6 +697,7 @@ try {
                     TotalCopyCallMs = [Math]::Round($sum * $msPerTick, 2)
                     PeakConcurrentCopyCalls = $peak
                     QueueInitializationMs = [Math]::Round($queueTicks * $msPerTick, 2)
+                    QueueReturnToFirstCopyMs = [Math]::Round(($first - $queueEnd) * $msPerTick, 2)
                     FileOperationTotalMs = [Math]::Round($itemTicks * $msPerTick, 2)
                     FileOperationOutsideCopyMs = [Math]::Round(($itemTicks - $sum) * $msPerTick, 2)
                 }
@@ -667,6 +731,11 @@ try {
         } finally { $clipboard.Dispose() }
     }
     if ($view) { $view.Quit() }
+    foreach ($path in $metadataFiles) {
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::SetAttributes($path, [IO.File]::GetAttributes($path) -band (-bnot [IO.FileAttributes]::ReadOnly))
+        }
+    }
     if ($labPath -and [IO.Directory]::Exists($labDirectory)) {
         try {
             [IO.File]::Delete($labPath)

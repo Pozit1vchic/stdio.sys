@@ -790,7 +790,7 @@ static volatile LONG copy_enabled, copy_accounted, copy_active;
 static volatile LONG64 copy_finished;
 static volatile LONG copy_profile, copy_profile_peak;
 static volatile LONG64 copy_profile_first, copy_profile_ticks;
-static volatile LONG64 copy_queue_ticks, copy_item_ticks;
+static volatile LONG64 copy_queue_ticks, copy_queue_finished, copy_item_ticks;
 static volatile LONG copy_queue_count, copy_item_count;
 static _Thread_local DWORD profiled_payloads;
 static _Thread_local struct {
@@ -877,6 +877,7 @@ static HRESULT profile_queue_init(void *tree, HWND owner, void *properties, cons
     last_error = GetLastError();
     QueryPerformanceCounter(&end);
     InterlockedAdd64(&copy_queue_ticks, end.QuadPart - start.QuadPart);
+    InterlockedExchange64(&copy_queue_finished, end.QuadPart);
     InterlockedIncrement(&copy_queue_count);
     SetLastError(last_error);
     return hr;
@@ -1348,6 +1349,7 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                     InterlockedExchange64(&copy_profile_first, 0);
                     InterlockedExchange64(&copy_profile_ticks, 0);
                     InterlockedExchange64(&copy_queue_ticks, 0);
+                    InterlockedExchange64(&copy_queue_finished, 0);
                     InterlockedExchange64(&copy_item_ticks, 0);
                     InterlockedExchange(&copy_queue_count, 0);
                     InterlockedExchange(&copy_item_count, 0);
@@ -1379,6 +1381,9 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == copy_window && message->lParam == 45) {
                 SetPropW(message->hwnd, L"stdio.lab.copy-item-count",
                          (HANDLE)((UINT_PTR)ReadAcquire(&copy_item_count) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 56) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-queue-finished",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&copy_queue_finished) + 1));
             }
         }
     }
