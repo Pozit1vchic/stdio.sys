@@ -21,7 +21,9 @@ param(
     [switch]$CheckIndexNested,
     [switch]$MeasureIndexConsumption,
     [switch]$MeasureViewDelivery,
-    [switch]$MeasureSearchStartup
+    [switch]$MeasureSearchStartup,
+    [switch]$KeyboardSearchInput,
+    [switch]$FocusSearchInput
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -78,6 +80,10 @@ if ($MeasureViewDelivery -and (!$MeasureIndexConsumption -or $CheckIndexRename))
 if ($MeasureSearchStartup -and (!$MeasureIndexConsumption -or !$CompareAdaptiveTimer)) {
     throw 'Search startup timing requires adaptive timing and index consumption measurement.'
 }
+$prepareSearchFocus = $KeyboardSearchInput -or $FocusSearchInput
+if ($prepareSearchFocus -and (!$MeasureSearchStartup -or $CheckAdaptiveCompletion -or $CheckIndexRename)) {
+    throw 'Search focus measurement requires a complete search startup measurement in an unchanged fixture.'
+}
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
     if (!$CheckSearchFallback -and $Rounds % 2) { throw 'Use an even number of paired search rounds.' }
@@ -93,6 +99,57 @@ public static class ExplorerViewOwner
 {
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint SendInput(uint count, Input[] events, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Input { public uint Type; public InputData Data; }
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InputData
+    {
+        [FieldOffset(0)] public KeyboardInput Key;
+        [FieldOffset(0)] public MouseInput Mouse;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct KeyboardInput
+    {
+        public ushort Key, Scan;
+        public uint Flags, Time;
+        public UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MouseInput
+    {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr Extra;
+    }
+
+    public static void TypeSearchQuery(IntPtr window, string query)
+    {
+        const uint Keyboard = 1, Unicode = 4, KeyUp = 2;
+        var events = new Input[query.Length * 2];
+        for (int i = 0; i < query.Length; i++) {
+            var input = new Input { Type = Keyboard, Data = new InputData { Key =
+                new KeyboardInput { Scan = query[i], Flags = Unicode } } };
+            events[i * 2] = input;
+            input.Data.Key.Flags |= KeyUp;
+            events[i * 2 + 1] = input;
+        }
+        if (GetForegroundWindow() != window)
+            throw new InvalidOperationException("The search fixture lost foreground focus.");
+        if (GetAsyncKeyState(0x11) < 0 || GetAsyncKeyState(0x10) < 0 || GetAsyncKeyState(0x12) < 0)
+            throw new InvalidOperationException("A modifier key is already down.");
+        if (SendInput((uint)events.Length, events, Marshal.SizeOf(typeof(Input))) != (uint)events.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct IoCounters
@@ -353,6 +410,7 @@ try {
         }
         return
     }
+    $primerUsed = $false
     for ($round = 1; $round -le $Rounds; $round++) {
         [void](Wait-TestValue {
             !$view.Busy -and $view.Document.Folder.Self.Path -eq $control
@@ -367,6 +425,7 @@ try {
             $explorer.Refresh()
             $searchImage = $explorer.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
             if (!$searchImage) {
+                $primerUsed = $true
                 $searchValue.SetValue(('System.FileName:="{0}"' -f $originalName))
                 $searchImage = Wait-TestValue {
                     if (!([string]$view.LocationName).Contains($originalName)) { return }
@@ -455,13 +514,35 @@ try {
             }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
             $editGap = [Math]::Round($typing.Elapsed.TotalMilliseconds, 2)
         }
+        if ($prepareSearchFocus) {
+            $focus = [Diagnostics.Stopwatch]::StartNew()
+            [void][ExplorerViewOwner]::SetForegroundWindow($window)
+            $searchBox = [Windows.Automation.AutomationElement]::FromHandle($window).FindFirst($scope, $searchEdit)
+            if (!$searchBox -or $view.Document.Folder.Self.Path -ne $target) {
+                throw 'The search input fixture is no longer open.'
+            }
+            $searchBox.SetFocus()
+            [void](Wait-TestValue {
+                [ExplorerViewOwner]::GetForegroundWindow() -eq $window -and $searchBox.Current.HasKeyboardFocus
+            } 'The search input fixture did not receive focus.')
+            $focusMs = $focus.Elapsed.TotalMilliseconds
+        }
         if ($MeasureSearchStartup) {
             [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 70, 'stdio.lab.search-startup-reset')
+        }
+        if ($prepareSearchFocus -and !$searchBox.Current.HasKeyboardFocus) {
+            throw 'The search box lost keyboard focus.'
         }
         $navigationStart = [DateTime]::UtcNow
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $inputTick = [Diagnostics.Stopwatch]::GetTimestamp()
-        if ($Search) { $searchValue.SetValue($searchText) } else { $view.Navigate2($target) }
+        if ($KeyboardSearchInput) {
+            [ExplorerViewOwner]::TypeSearchQuery($window, $searchText)
+        } elseif ($Search) {
+            $searchValue.SetValue($searchText)
+        } else {
+            $view.Navigate2($target)
+        }
         if ($MeasureSearchStartup) { $inputReturned = [Diagnostics.Stopwatch]::GetTimestamp() }
         $sample = @{ First = $null; View = $null; ViewProbe = $null; UiProbe = $null }
         $total = Wait-TestValue {
@@ -626,6 +707,9 @@ try {
                 }
                 $msPerTick = 1000 / [double][Diagnostics.Stopwatch]::Frequency
                 $result | Add-Member -NotePropertyMembers @{
+                    SearchInputMethod = $(if ($KeyboardSearchInput) { 'Keyboard' } else { 'SetValue' })
+                    SearchFocusMs = $(if ($prepareSearchFocus) { [Math]::Round($focusMs, 2) })
+                    SearchPrimerUsed = $primerUsed
                     SearchInputCallMs = [Math]::Round(($inputReturned - $inputTick) * $msPerTick, 2)
                     SearchInputToNotifyMs = [Math]::Round(($notify - $inputTick) * $msPerTick, 2)
                     SearchNotifyToTimerMs = [Math]::Round(($timer - $notify) * $msPerTick, 2)
