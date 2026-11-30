@@ -21,6 +21,57 @@ public static class ExplorerProcessProbe
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, IntPtr wParam,
         IntPtr lParam, uint flags, uint timeout, out IntPtr result);
+
+    public sealed class WindowResponseProbe : IDisposable
+    {
+        private readonly System.Threading.ManualResetEvent stop = new System.Threading.ManualResetEvent(false);
+        private readonly System.Threading.Thread worker;
+        private readonly System.Collections.Generic.List<Tuple<long, long, bool>> samples =
+            new System.Collections.Generic.List<Tuple<long, long, bool>>();
+        public int Failures { get; private set; }
+
+        public WindowResponseProbe(IntPtr window, uint owner)
+        {
+            worker = new System.Threading.Thread(() => {
+                do {
+                    uint actual;
+                    if (GetWindowThreadProcessId(window, out actual) == 0 || actual != owner)
+                        break;
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                    IntPtr ignored;
+                    bool answered = SendMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, 3, 250,
+                        out ignored) != IntPtr.Zero;
+                    samples.Add(Tuple.Create(start, System.Diagnostics.Stopwatch.GetTimestamp(), answered));
+                } while (!stop.WaitOne(20));
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        public double[] Finish(long copyEnd)
+        {
+            stop.Set();
+            worker.Join();
+            var responseTimes = new System.Collections.Generic.List<double>();
+            foreach (var sample in samples) {
+                if (sample.Item1 >= copyEnd)
+                    break;
+                if (sample.Item3)
+                    responseTimes.Add((sample.Item2 - sample.Item1) *
+                        1000.0 / System.Diagnostics.Stopwatch.Frequency);
+                else
+                    Failures++;
+            }
+            return responseTimes.ToArray();
+        }
+
+        public void Dispose()
+        {
+            stop.Set();
+            worker.Join();
+            stop.Dispose();
+        }
+    }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern ushort GlobalAddAtom(string value);
     [DllImport("kernel32.dll")]

@@ -11,6 +11,7 @@ param(
     [switch]$ConcurrentCopy,
     [switch]$LabWalkBudget,
     [switch]$LabAdaptiveWalkBudget,
+    [switch]$MeasureConcurrentWindowResponse,
     [ValidateRange(1, 64)][int]$ConcurrentCopyMiB = 32,
     [ValidateRange(7, 120)][int]$ConcurrentTimeoutSeconds = 7,
     [ValidateRange(0, 16)][int]$Depth = 0,
@@ -21,7 +22,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $expectFallback = $Junction -or $DeniedDirectory
 if (($LabWalkBudget -and $LabAdaptiveWalkBudget) -or
-    (($LabWalkBudget -or $LabAdaptiveWalkBudget) -and !$ConcurrentCopy) -or
+    (($LabWalkBudget -or $LabAdaptiveWalkBudget -or $MeasureConcurrentWindowResponse) -and !$ConcurrentCopy) -or
     ($ConcurrentCopy -and (!$LabDll -or !$LabFullWalk -or $LabPassThrough -or $expectFallback -or
                           $CheckWalkProgress -or $CheckWalkCancellation))) {
     throw 'Concurrent copy requires the active full walk with an ordinary fixture.'
@@ -207,6 +208,9 @@ try {
         [void](Wait-For {
             [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 25, 'stdio.lab.copy-active') -gt 0
         } 'Explorer did not start a native copy in the properties process.' 1)
+        if ($MeasureConcurrentWindowResponse) {
+            $responseProbe = [ExplorerProcessProbe+WindowResponseProbe]::new($window, $owner)
+        }
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 10, 'stdio.lab.resumed')
     }
 
@@ -277,6 +281,12 @@ try {
         } 'Explorer did not account for all copies.' 10 $ConcurrentTimeoutSeconds)
         $copyEnd = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 26, 'stdio.lab.copy-finished')
         $copyElapsed = [Math]::Round(($copyEnd - $copyStartTick) * 1000 / [Diagnostics.Stopwatch]::Frequency, 2)
+        if ($responseProbe) {
+            $responseTimes = @($responseProbe.Finish($copyEnd))
+            if (!$responseTimes.Count -and !$responseProbe.Failures) {
+                throw 'No samples were recorded during the native copy.'
+            }
+        }
         $yields = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 24, 'stdio.lab.walk-yields')
         $budgetLimit = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 28, 'stdio.lab.walk-device-limit')
         if (($LabWalkBudget -or $LabAdaptiveWalkBudget) -and !$budgetLimit) {
@@ -368,8 +378,12 @@ try {
     }
     if ($dll) {
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $dll, 4, 'stdio.lab.disabled')
-        if (![ExplorerProcessProbe]::PostMessage($dialogHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
-            throw 'Could not close the first properties dialog.'
+        if ($dialogHandle -eq [IntPtr]::Zero -or
+            ![ExplorerProcessProbe]::PostMessage($dialogHandle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) {
+            $openDialog = Find-PropertiesWindow
+            if ($openDialog) {
+                $openDialog.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close()
+            }
         }
         [void](Wait-For {
             !(Find-PropertiesWindow)
@@ -418,8 +432,13 @@ try {
         BackgroundWalkBudget = [bool]($LabWalkBudget -or $LabAdaptiveWalkBudget)
         WalkDeviceLimit = $budgetLimit
         WalkNativeYields = $yields
+        WindowResponseMilliseconds = $(if ($responseProbe) {
+            ($responseTimes | ForEach-Object { $_.ToString('0.000', [Globalization.CultureInfo]::InvariantCulture) }) -join ' '
+        })
+        WindowResponseFailures = $(if ($responseProbe) { $responseProbe.Failures })
     }
 } finally {
+    if ($responseProbe) { $responseProbe.Dispose() }
     $copyCleanupError = $null
     if ($dll -and $view) {
         try {
