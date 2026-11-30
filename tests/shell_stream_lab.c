@@ -244,6 +244,8 @@ static volatile LONG search_adaptive;
 static volatile LONG search_timer_last;
 static volatile LONG grep_generation;
 static volatile LONG64 grep_first_next;
+static volatile LONG search_measure_startup;
+static volatile LONG64 search_notify_tick, search_timer_tick, search_enum_enter_tick, search_enum_exit_tick;
 
 typedef struct {
     IEnumIDList iface;
@@ -467,7 +469,13 @@ static BOOL grep_cancelled(void *context)
 
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
 {
+    BOOL measure = ReadAcquire(&search_measure_startup);
+    LARGE_INTEGER enum_enter = {0}, enum_exit = {0};
+    if (measure)
+        QueryPerformanceCounter(&enum_enter);
     HRESULT hr = stock_grep_enum(query, folder);
+    if (measure)
+        QueryPerformanceCounter(&enum_exit);
     IEnumIDList **stock = (IEnumIDList **)((BYTE *)query + GREP_ENUMERATOR_OFFSET);
     ICondition *condition = *(ICondition **)((BYTE *)query + GREP_CONDITION_OFFSET);
     PIDLIST_ABSOLUTE root = NULL;
@@ -509,6 +517,10 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
                     IEnumIDList_Release(*stock);
                     *stock = &candidates->iface;
                     QueryPerformanceCounter(&end);
+                    if (measure) {
+                        InterlockedExchange64(&search_enum_enter_tick, enum_enter.QuadPart);
+                        InterlockedExchange64(&search_enum_exit_tick, enum_exit.QuadPart);
+                    }
                     InterlockedExchange64(&grep_candidates_ready, end.QuadPart);
                     InterlockedIncrement(&grep_hits);
                 } else {
@@ -537,6 +549,11 @@ static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD fla
     BOOL user_edit = GetCurrentThreadId() == search_thread && flags == 1;
     BOOL complete = user_edit && exact_name_query(text, NULL, NULL) && stripped && !wcscmp(text, stripped);
     HRESULT result;
+    if (complete && ReadAcquire(&search_measure_startup)) {
+        LARGE_INTEGER now;
+        if (QueryPerformanceCounter(&now))
+            InterlockedCompareExchange64(&search_notify_tick, now.QuadPart, 0);
+    }
     search_notify_delay = complete ? (UINT)ReadAcquire(&search_timer_delay) : 0;
     if (user_edit && ReadAcquire(&search_adaptive)) {
         ULONGLONG now = GetTickCount64();
@@ -584,6 +601,11 @@ static UINT_PTR WINAPI search_timer(HWND window, UINT_PTR id, UINT delay, TIMERP
         accelerated = search_notify_delay;
     UINT_PTR timer = stock_search_timer(window, id, accelerated ? accelerated : delay, callback);
     if (accelerated && timer) {
+        if (ReadAcquire(&search_measure_startup)) {
+            LARGE_INTEGER now;
+            if (QueryPerformanceCounter(&now))
+                InterlockedCompareExchange64(&search_timer_tick, now.QuadPart, 0);
+        }
         InterlockedExchange(&search_timer_last, (LONG)accelerated);
         InterlockedIncrement(&search_timer_hits);
     }
@@ -684,6 +706,7 @@ static DWORD remove_search_timer(void)
     BYTE *notify = search_shell + SEARCH_NOTIFY_CALL, *timer = search_shell + SEARCH_TIMER_CALL;
     int32_t current_notify, current_timer, original_notify, original_timer;
     InterlockedExchange(&search_timer_delay, 0);
+    InterlockedExchange(&search_measure_startup, FALSE);
     InterlockedExchange(&search_adaptive, FALSE);
     if (!memcmp(notify, search_notify_code, sizeof(search_notify_code)) &&
         !memcmp(timer, search_timer_code, sizeof(search_timer_code)))
@@ -1408,6 +1431,19 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 55) {
                 SetPropW(message->hwnd, L"stdio.lab.index-first-next-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 70) {
+                InterlockedExchange64(&search_notify_tick, 0);
+                InterlockedExchange64(&search_timer_tick, 0);
+                InterlockedExchange64(&search_enum_enter_tick, 0);
+                InterlockedExchange64(&search_enum_exit_tick, 0);
+                InterlockedExchange(&search_measure_startup, TRUE);
+                SetPropW(message->hwnd, L"stdio.lab.search-startup-reset", (HANDLE)(UINT_PTR)1);
+            } else if (message->hwnd == search_window && message->lParam >= 71 && message->lParam <= 74) {
+                static volatile LONG64 *const ticks[] = {
+                    &search_notify_tick, &search_timer_tick, &search_enum_enter_tick, &search_enum_exit_tick
+                };
+                SetPropW(message->hwnd, L"stdio.lab.search-startup-tick",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(ticks[message->lParam - 71]) + 1));
             } else if (message->hwnd == copy_window && message->lParam == 37) {
                 DWORD result = ERROR_BUSY;
                 if (!ReadAcquire(&copy_active)) {

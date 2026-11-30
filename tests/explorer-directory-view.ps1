@@ -20,7 +20,8 @@ param(
     [switch]$CheckIndexRename,
     [switch]$CheckIndexNested,
     [switch]$MeasureIndexConsumption,
-    [switch]$MeasureViewDelivery
+    [switch]$MeasureViewDelivery,
+    [switch]$MeasureSearchStartup
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -73,6 +74,9 @@ if ($MeasureIndexConsumption -and (!$CompareSearchIndex -or $CheckSearchReplacem
 }
 if ($MeasureViewDelivery -and (!$MeasureIndexConsumption -or $CheckIndexRename)) {
     throw 'View delivery timing requires a stable, single-result index consumption measurement.'
+}
+if ($MeasureSearchStartup -and (!$MeasureIndexConsumption -or !$CompareAdaptiveTimer)) {
+    throw 'Search startup timing requires adaptive timing and index consumption measurement.'
 }
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
@@ -451,10 +455,14 @@ try {
             }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
             $editGap = [Math]::Round($typing.Elapsed.TotalMilliseconds, 2)
         }
+        if ($MeasureSearchStartup) {
+            [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 70, 'stdio.lab.search-startup-reset')
+        }
         $navigationStart = [DateTime]::UtcNow
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $inputTick = [Diagnostics.Stopwatch]::GetTimestamp()
         if ($Search) { $searchValue.SetValue($searchText) } else { $view.Navigate2($target) }
+        if ($MeasureSearchStartup) { $inputReturned = [Diagnostics.Stopwatch]::GetTimestamp() }
         $sample = @{ First = $null; View = $null; ViewProbe = $null; UiProbe = $null }
         $total = Wait-TestValue {
             if (!$Search -and $view.Document.Folder.Self.Path -ne $target) { return }
@@ -605,6 +613,25 @@ try {
                 $result | Add-Member -NotePropertyMembers @{
                     IndexReadyToFirstNextMs = $(if ($indexHits -eq 1) { $readyToNext })
                     IndexFirstNextToFirstItemMs = $(if ($indexHits -eq 1) { $nextToItem })
+                }
+            }
+            if ($MeasureSearchStartup) {
+                if ($indexHits -ne 1) { throw 'Search startup timing requires one indexed enumerator.' }
+                $notify, $timer, $enumEnter, $enumExit = @(71..74 | ForEach-Object {
+                    [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $_, 'stdio.lab.search-startup-tick')
+                })
+                if ($notify -lt $inputTick -or $timer -lt $notify -or $enumEnter -lt $timer -or
+                    $enumExit -lt $enumEnter -or $ready -lt $enumExit) {
+                    throw "The search startup markers are missing or out of order in round $round."
+                }
+                $msPerTick = 1000 / [double][Diagnostics.Stopwatch]::Frequency
+                $result | Add-Member -NotePropertyMembers @{
+                    SearchInputCallMs = [Math]::Round(($inputReturned - $inputTick) * $msPerTick, 2)
+                    SearchInputToNotifyMs = [Math]::Round(($notify - $inputTick) * $msPerTick, 2)
+                    SearchNotifyToTimerMs = [Math]::Round(($timer - $notify) * $msPerTick, 2)
+                    SearchTimerToEnumMs = [Math]::Round(($enumEnter - $timer) * $msPerTick, 2)
+                    SearchStockEnumMs = [Math]::Round(($enumExit - $enumEnter) * $msPerTick, 2)
+                    SearchEnumToReadyMs = [Math]::Round(($ready - $enumExit) * $msPerTick, 2)
                 }
             }
         }
