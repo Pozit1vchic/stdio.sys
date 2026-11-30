@@ -1184,7 +1184,8 @@ void directory_search_close(DIRECTORY_SEARCH *search)
 }
 
 static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
-                                wchar_t *buffer, PIDLIST_ABSOLUTE *id)
+                                wchar_t *buffer, PIDLIST_ABSOLUTE *id, PCWSTR *file_path,
+                                DWORD *file_attributes)
 {
     wchar_t *path = entry_path_cached(index, entry, buffer, NULL), *actual = NULL;
     ULONGLONG size;
@@ -1203,11 +1204,15 @@ static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
     if (FAILED(hr)) {
         CoTaskMemFree(*id);
         *id = NULL;
+    } else {
+        *file_path = path + 4;
+        *file_attributes = attributes;
     }
     return hr;
 }
 
-static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellItemArray **items)
+static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellItemArray **items,
+                                 DIRECTORY_SEARCH_MATCH match, void *match_context)
 {
     INDEX *index;
     PIDLIST_ABSOLUTE *ids = NULL;
@@ -1242,34 +1247,48 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
         }
     }
     if (count) {
-        ids = calloc(count, sizeof(*ids));
+        if (items)
+            ids = calloc(count, sizeof(*ids));
         buffer = malloc(PATH_CHARS * sizeof(*buffer));
-        if (!ids || !buffer) {
+        if ((items && !ids) || !buffer) {
             hr = E_OUTOFMEMORY;
             goto done;
         }
         for (size_t i = first; i < last; ++i) {
             const INDEX_ENTRY *entry = index->exact_names[i];
+            PIDLIST_ABSOLUTE id = NULL;
+            PCWSTR path;
+            DWORD attributes;
             if (CompareStringOrdinal(entry->name, -1, name, -1, TRUE) != CSTR_EQUAL)
                 continue;
             if (index_cancelled(index)) {
                 hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
                 goto done;
             }
-            hr = verified_item_id(index, entry, buffer, &ids[parsed]);
+            hr = verified_item_id(index, entry, buffer, &id, &path, &attributes);
             if (FAILED(hr))
                 goto done;
-            ++parsed;
+            if (match) {
+                hr = match(match_context, id, path, attributes);
+                CoTaskMemFree(id);
+                if (FAILED(hr))
+                    goto done;
+            } else {
+                ids[parsed++] = id;
+            }
         }
-        hr = SHCreateShellItemArrayFromIDLists((UINT)count, (PCIDLIST_ABSOLUTE *)ids, &array);
+        if (items)
+            hr = SHCreateShellItemArrayFromIDLists((UINT)count, (PCIDLIST_ABSOLUTE *)ids, &array);
     }
     if (SUCCEEDED(hr) && index_cancelled(index))
         hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     if (SUCCEEDED(hr)) {
         DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
         if (state == WAIT_TIMEOUT) {
-            *items = array;
-            array = NULL;
+            if (items) {
+                *items = array;
+                array = NULL;
+            }
         } else {
             hr = HRESULT_FROM_WIN32(state == WAIT_FAILED ? GetLastError() : ERROR_RETRY);
         }
@@ -1344,14 +1363,15 @@ static BOOL required_exact_name(ICondition *condition, PCWSTR component, size_t 
     return matches;
 }
 
-HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
-                                   BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
-                                   void *context, IShellItemArray **items)
+static HRESULT run_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
+                                    BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
+                                    void *context, IShellItemArray **items,
+                                    DIRECTORY_SEARCH_MATCH match, void *match_context)
 {
     PCWSTR component;
     WCHAR name[EXACT_NAME_LIMIT + 1];
     size_t name_length;
-    if (!search || !query || !condition || !items)
+    if (!search || !query || !condition || (!items && !match))
         return E_INVALIDARG;
     if (!exact_name_query(query, &component, &name_length))
         return E_NOTIMPL;
@@ -1365,10 +1385,26 @@ HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICond
     search->index.cancelled = cancelled;
     search->index.cancel_context = context;
     search->index.cancel_entries = 0;
-    HRESULT hr = search_exact_name(search, name, items);
+    HRESULT hr = search_exact_name(search, name, items, match, match_context);
     search->index.cancelled = NULL;
     search->index.cancel_context = NULL;
     return hr;
+}
+
+HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
+                                   BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
+                                   void *context, IShellItemArray **items)
+{
+    return run_search_condition(search, query, condition, candidates_only, cancelled, context,
+                                items, NULL, NULL);
+}
+
+HRESULT directory_search_visit(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
+                               DIRECTORY_SEARCH_CANCEL cancelled, void *cancel_context,
+                               DIRECTORY_SEARCH_MATCH match, void *match_context)
+{
+    return run_search_condition(search, query, condition, TRUE, cancelled, cancel_context,
+                                NULL, match, match_context);
 }
 
 DWORD index_console(const wchar_t *drive)

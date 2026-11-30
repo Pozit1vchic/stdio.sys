@@ -362,6 +362,7 @@ try {
         }
         $navigationStart = [DateTime]::UtcNow
         $clock = [Diagnostics.Stopwatch]::StartNew()
+        $inputTick = [Diagnostics.Stopwatch]::GetTimestamp()
         if ($Search) { $searchValue.SetValue($searchText) } else { $view.Navigate2($target) }
         $sample = @{ First = $null }
         $total = Wait-TestValue {
@@ -464,6 +465,15 @@ try {
                 IndexEnabled = $indexActive
                 IndexHits = $indexHits
                 IndexLookupMs = $(if ($indexActive) { $lookupUs / 1000 })
+                IndexReadyToFirstItemMs = $null
+            }
+            if ($CompareSearchIndex -and $indexHits -eq 1 -and !$CheckSearchReplacement) {
+                $ready = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 54, 'stdio.lab.index-ready-tick')
+                $readyMs = ($ready - $inputTick) * 1000 / [double][Diagnostics.Stopwatch]::Frequency
+                if ($readyMs -lt 0 -or $readyMs -gt $sample.First) {
+                    throw "Unexpected index ready time: $readyMs ms."
+                }
+                $result.IndexReadyToFirstItemMs = [Math]::Round($sample.First - $readyMs, 2)
             }
         }
         if ($SearchRename) {

@@ -374,73 +374,50 @@ static BOOL candidate_supported(PCWSTR path)
                            FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE));
 }
 
-static BOOL add_index_candidate(INDEXED_ENUM *list, PIDLIST_ABSOLUTE folder, PCWSTR folder_path,
-                                IShellItem *item)
+typedef struct {
+    PIDLIST_ABSOLUTE folder;
+    PCWSTR path;
+    UINT seen, count;
+    PITEMID_CHILD ids[256];
+} INDEX_CANDIDATES;
+
+static HRESULT add_index_candidate(void *context, PCIDLIST_ABSOLUTE id, PCWSTR path, DWORD attributes)
 {
-    PIDLIST_ABSOLUTE id = NULL, first = NULL;
+    INDEX_CANDIDATES *list = context;
+    PIDLIST_ABSOLUTE first = NULL;
     PITEMID_CHILD child = NULL;
-    PWSTR path = NULL, first_path = NULL;
-    BOOL ok = FALSE;
-    if (FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path)))
-        goto done;
-    if (!path_is_descendant(folder_path, path)) {
-        ok = TRUE;
-        goto done;
-    }
-    if (!candidate_supported(path) || FAILED(SHGetIDListFromObject((IUnknown *)item, &id)))
-        goto done;
-    PCUIDLIST_RELATIVE relative = ILFindChild(folder, id);
+    PWSTR first_path = NULL;
+    HRESULT hr = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    if (++list->seen > ARRAYSIZE(list->ids))
+        return hr;
+    if (!path_is_descendant(list->path, path))
+        return S_OK;
+    if (attributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM |
+                      FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE))
+        return hr;
+    PCUIDLIST_RELATIVE relative = ILFindChild(list->folder, id);
     if (!relative || !relative->mkid.cb || !(child = ILCloneFirst(relative)))
         goto done;
     for (UINT i = 0; i < list->count; ++i) {
         if (ILIsEqual(list->ids[i], child)) {
-            ok = TRUE;
+            hr = S_OK;
             goto done;
         }
     }
-    if (!ILIsParent(folder, id, TRUE)) {
-        first = ILCombine(folder, child);
+    if (!ILIsParent(list->folder, id, TRUE)) {
+        first = ILCombine(list->folder, child);
         if (!first || FAILED(SHGetNameFromIDList(first, SIGDN_FILESYSPATH, &first_path)) ||
             !candidate_supported(first_path))
             goto done;
     }
     list->ids[list->count++] = child;
     child = NULL;
-    ok = TRUE;
+    hr = S_OK;
 done:
     CoTaskMemFree(first_path);
     CoTaskMemFree(first);
     CoTaskMemFree(child);
-    CoTaskMemFree(path);
-    CoTaskMemFree(id);
-    return ok;
-}
-
-static IEnumIDList *index_candidates(PIDLIST_ABSOLUTE folder, PCWSTR path, IShellItemArray *items,
-                                     LONG generation)
-{
-    DWORD count = 0;
-    INDEXED_ENUM *list;
-    if (items && (FAILED(IShellItemArray_GetCount(items, &count)) || count > 256))
-        return NULL;
-    list = allocate_indexed_enum(count);
-    if (!list)
-        return NULL;
-    list->count = 0;
-    list->generation = generation;
-    for (DWORD i = 0; i < count; ++i) {
-        IShellItem *item = NULL;
-        BOOL ok = FALSE;
-        if (SUCCEEDED(IShellItemArray_GetItemAt(items, i, &item))) {
-            ok = add_index_candidate(list, folder, path, item);
-            IShellItem_Release(item);
-        }
-        if (!ok) {
-            indexed_release(&list->iface);
-            return NULL;
-        }
-    }
-    return &list->iface;
+    return hr;
 }
 
 typedef HRESULT (*GREP_ENUM_FOLDER)(void *, IShellFolder *);
@@ -457,6 +434,7 @@ static DIRECTORY_SEARCH *grep_index;
 static volatile LONG grep_enabled, grep_hits, grep_status;
 static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
 static volatile LONG64 grep_lookup_us;
+static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
 static LONG grep_query_generation;
 
@@ -486,8 +464,6 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     PIDLIST_ABSOLUTE root = NULL;
     PWSTR path = NULL;
     IPersistFolder2 *persist = NULL;
-    IShellItemArray *items = NULL;
-    IEnumIDList *candidates = NULL;
     WCHAR text[ARRAYSIZE(grep_query)];
     LONG generation;
     if (FAILED(hr) || !*stock || !condition || !ReadAcquire(&grep_enabled) ||
@@ -504,32 +480,40 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         (!wcscmp(path, grep_root) || path_is_descendant(grep_root, path))) {
         LARGE_INTEGER start, end;
         GREP_SEARCH_STATE state = { .generation = generation };
+        INDEX_CANDIDATES matches = { .folder = root, .path = path };
         QueryPerformanceCounter(&start);
         HRESULT result = grep_index ? S_OK : directory_search_open(grep_root, &grep_index);
         if (SUCCEEDED(result))
-            result = directory_search_condition(grep_index, text, condition, TRUE, grep_cancelled,
-                                                &state, &items);
+            result = directory_search_visit(grep_index, text, condition, grep_cancelled, &state,
+                                            add_index_candidate, &matches);
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
+        if (SUCCEEDED(result)) {
+            if (ReadAcquire(&grep_generation) != generation || !ReadAcquire(&grep_enabled)) {
+                result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+            } else {
+                INDEXED_ENUM *candidates = allocate_indexed_enum(matches.count);
+                if (candidates) {
+                    candidates->generation = generation;
+                    memcpy(candidates->ids, matches.ids, matches.count * sizeof(*matches.ids));
+                    matches.count = 0;
+                    IEnumIDList_Release(*stock);
+                    *stock = &candidates->iface;
+                    QueryPerformanceCounter(&end);
+                    InterlockedExchange64(&grep_candidates_ready, end.QuadPart);
+                    InterlockedIncrement(&grep_hits);
+                } else {
+                    result = E_OUTOFMEMORY;
+                }
+            }
+        }
+        while (matches.count)
+            CoTaskMemFree(matches.ids[--matches.count]);
         QueryPerformanceCounter(&end);
         InterlockedExchange64(&grep_lookup_us, (end.QuadPart - start.QuadPart) * 1000000 /
                                                 grep_frequency.QuadPart);
-        if (SUCCEEDED(result))
-            candidates = index_candidates(root, path, items, generation);
-        if (candidates && ReadAcquire(&grep_generation) == generation && ReadAcquire(&grep_enabled)) {
-            IEnumIDList_Release(*stock);
-            *stock = candidates;
-            candidates = NULL;
-            InterlockedIncrement(&grep_hits);
-        } else if (SUCCEEDED(result)) {
-            result = HRESULT_FROM_WIN32(candidates ? ERROR_CANCELLED : ERROR_INVALID_DATA);
-        }
         InterlockedExchange(&grep_status, result);
     }
-    if (candidates)
-        IEnumIDList_Release(candidates);
-    if (items)
-        IShellItemArray_Release(items);
     if (persist)
         IPersistFolder2_Release(persist);
     CoTaskMemFree(path);
@@ -1320,6 +1304,7 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 InterlockedExchange(&grep_enabled, message->lParam == 31);
                 InterlockedExchange(&grep_status, E_PENDING);
                 InterlockedExchange64(&grep_lookup_us, 0);
+                InterlockedExchange64(&grep_candidates_ready, 0);
                 SetPropW(message->hwnd, L"stdio.lab.index-mode", (HANDLE)(UINT_PTR)1);
             } else if (message->hwnd == search_window && message->lParam == 33) {
                 SetPropW(message->hwnd, L"stdio.lab.index-hits",
@@ -1343,6 +1328,9 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 53) {
                 SetPropW(message->hwnd, L"stdio.lab.index-cancellations",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_cancelled_searches) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 54) {
+                SetPropW(message->hwnd, L"stdio.lab.index-ready-tick",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&grep_candidates_ready) + 1));
             } else if (message->hwnd == copy_window && message->lParam == 37) {
                 DWORD result = ERROR_BUSY;
                 if (!ReadAcquire(&copy_active)) {

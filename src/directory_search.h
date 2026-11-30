@@ -4,6 +4,8 @@
 
 typedef struct DIRECTORY_SEARCH DIRECTORY_SEARCH;
 typedef BOOL (*DIRECTORY_SEARCH_CANCEL)(void *context);
+typedef HRESULT (*DIRECTORY_SEARCH_MATCH)(void *context, PCIDLIST_ABSOLUTE id, PCWSTR path,
+                                          DWORD attributes);
 
 /* One local NTFS scope. Serialize calls on a COM-initialized background thread
    using the process token. Release the scope when its search view closes. */
@@ -19,3 +21,8 @@ void directory_search_close(DIRECTORY_SEARCH *search);
 HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
                                    BOOL candidates_only, DIRECTORY_SEARCH_CANCEL cancelled,
                                    void *context, IShellItemArray **items);
+
+/* The visitor borrows each verified match. Discard collected candidates on failure. */
+HRESULT directory_search_visit(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
+                               DIRECTORY_SEARCH_CANCEL cancelled, void *cancel_context,
+                               DIRECTORY_SEARCH_MATCH match, void *match_context);
