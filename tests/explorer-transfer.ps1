@@ -248,33 +248,41 @@ function Set-TransferClipboard($Item, [string[]]$Paths, [string]$Verb, [switch]$
 function Open-KeyboardFolder([string]$Path) {
     $view.Navigate2($Path)
     $window = [IntPtr]$view.HWND
-    $list = Wait-Observed {
+    [void](Wait-Observed {
         if ($view.Busy -or $view.Document.Folder.Self.Path -ne $Path) { return }
-        $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
-        $rootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $keyboardListCondition)
-    } "Explorer did not open the keyboard fixture: $Path"
-    [void][TransferProbe]::SetForegroundWindow($window)
-    $list.SetFocus()
+        try {
+            $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
+            $list = $rootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $keyboardListCondition)
+            if (!$list) { return }
+            [void][TransferProbe]::SetForegroundWindow($window)
+            $list.SetFocus()
+            $true
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    } "Explorer did not open the keyboard fixture: $Path")
 }
 
 function Send-TransferShortcut([string]$Path, [char]$Key) {
     $window = [IntPtr]$view.HWND
-    [uint32]$actual = 0
-    [void][TransferProbe]::GetWindowThreadProcessId($window, [ref]$actual)
-    if ($actual -ne $owner -or $view.Document.Folder.Self.Path -ne $Path -or
-        [TransferProbe]::GetForegroundWindow() -ne $window) {
-        throw "The isolated Explorer window lost focus or changed folders before Ctrl+$Key."
-    }
-    $element = [Windows.Automation.AutomationElement]::FocusedElement
     $walker = [Windows.Automation.TreeWalker]::RawViewWalker
-    while ($element -and $element.Current.ProcessId -eq $owner) {
-        if ($element.Current.AutomationId -eq 'listview') {
-            [TransferProbe]::SendControlKey($window, [uint16]$Key)
-            return
+    [void](Wait-Observed {
+        [uint32]$actual = 0
+        [void][TransferProbe]::GetWindowThreadProcessId($window, [ref]$actual)
+        if ($actual -ne $owner -or $view.Document.Folder.Self.Path -ne $Path -or
+            [TransferProbe]::GetForegroundWindow() -ne $window) {
+            throw "The isolated Explorer window lost focus or changed folders before Ctrl+$Key."
         }
-        $element = $walker.GetParent($element)
-    }
-    throw "The file list lost keyboard focus before Ctrl+$Key."
+        try {
+            $element = [Windows.Automation.AutomationElement]::FocusedElement
+            while ($element -and $element.Current.ProcessId -eq $owner) {
+                if ($element.Current.AutomationId -eq 'listview') { return $true }
+                $element = $walker.GetParent($element)
+            }
+            $rootElement = [Windows.Automation.AutomationElement]::FromHandle($window)
+            $list = $rootElement.FindFirst([Windows.Automation.TreeScope]::Descendants, $keyboardListCondition)
+            if ($list) { $list.SetFocus() }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    } "The file list did not get keyboard focus before Ctrl+$Key.")
+    [TransferProbe]::SendControlKey($window, [uint16]$Key)
 }
 
 function Wait-CopyAccounting([long]$Before, [int]$Minimum) {
