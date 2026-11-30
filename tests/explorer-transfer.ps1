@@ -9,6 +9,7 @@ param(
     [switch]$CompareKeyboardShortcuts,
     [switch]$CheckCopyMetadata,
     [switch]$ObserveCopyProgress,
+    [switch]$CheckCopyCancellation,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
     [switch]$ProfileCopyPhases,
@@ -30,6 +31,9 @@ if ($CheckCopyMetadata -and (!$KeyboardShortcuts -or $SourceBuildDirectory)) {
 }
 if ($ObserveCopyProgress -and !$ProfileCopyPhases) {
     throw 'Progress observation requires phase profiling.'
+}
+if ($CheckCopyCancellation -and (!$ObserveCopyProgress -or !$KeyboardShortcuts -or $FileCount -lt 128)) {
+    throw 'Cancellation requires keyboard copy with progress observation and at least 128 test files.'
 }
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
 if ($Recycle -and $Operation -ne 'Both') { throw 'The operation filter applies to transfers only.' }
@@ -282,6 +286,29 @@ function Wait-CopyAccounting([long]$Before, [int]$Minimum) {
     } 'Explorer did not account for the expected native copies.'
 }
 
+function Find-CopyCancelButton([string]$FixtureName) {
+    $classProperty = [Windows.Automation.AutomationElement]::ClassNameProperty
+    $idProperty = [Windows.Automation.AutomationElement]::AutomationIdProperty
+    $windowCondition = New-Object Windows.Automation.PropertyCondition($classProperty, 'OperationStatusWindow')
+    $tileCondition = New-Object Windows.Automation.PropertyCondition($classProperty, 'OperationTileDialog')
+    $sourceCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltFirstLocation')
+    $destinationCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltSecondLocation')
+    $cancelCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltCancelButton')
+    $desktop = [Windows.Automation.AutomationElement]::RootElement
+    foreach ($dialog in $desktop.FindAll('Children', $windowCondition)) {
+        try {
+            foreach ($tile in $dialog.FindAll('Descendants', $tileCondition)) {
+                $sourceLink = $tile.FindFirst('Descendants', $sourceCondition)
+                $destinationLink = $tile.FindFirst('Descendants', $destinationCondition)
+                if ($sourceLink -and $destinationLink -and $sourceLink.Current.Name -ceq $FixtureName -and
+                    $destinationLink.Current.Name -ceq $FixtureName) {
+                    return $tile.FindFirst('Descendants', $cancelCondition)
+                }
+            }
+        } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+
 $parent = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $fixtureName = 'stdio-transfer-' + [guid]::NewGuid().ToString('N')
 $root = Join-Path $parent $fixtureName
@@ -340,6 +367,10 @@ try {
             $install = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 41,
                 'stdio.lab.copy-phase-install')
             if ($install) { throw "Copy phase profiling refused to install, Win32 error $install." }
+        }
+        if ($CheckCopyCancellation) {
+            [void][ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 66,
+                'stdio.lab.copy-slow-progress')
         }
     }
     $patcher = $explorer.Modules | Where-Object ModuleName -eq ExplorerPatcher.amd64.dll
@@ -507,8 +538,10 @@ try {
             if ($labReady) {
                 $before = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21, 'stdio.lab.copy-accounted')
             }
-            $source = Join-Path $sourceRoot "$transfer-$round"
-            $output = Join-Path $target "$transfer-$round"
+            $fixtureName = if ($CheckCopyCancellation) { 'stdio-cancel-' + [guid]::NewGuid().ToString('N') }
+                           else { "$transfer-$round" }
+            $source = Join-Path $sourceRoot $fixtureName
+            $output = Join-Path $target $fixtureName
             [void][IO.Directory]::CreateDirectory($source)
             $pasteFolder = $destination
             if ($FlatSelection) {
@@ -599,6 +632,46 @@ try {
             elseif ($transfer -eq 'Copy') { $destination.CopyHere($source) }
             else { $destination.MoveHere($source) }
 
+            if ($CheckCopyCancellation) {
+                $cancel = Wait-Observed { Find-CopyCancelButton $fixtureName } 'The fixture copy progress tile did not appear.'
+                $cancelAt = $watch.Elapsed.TotalMilliseconds
+                $pattern = $null
+                if ($cancel.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                    $pattern.Invoke()
+                } else {
+                    $cancel.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
+                }
+                [void](Wait-Observed { !(Find-CopyCancelButton $fixtureName) } 'The fixture copy progress tile did not close.')
+                Start-Sleep -Milliseconds 600
+                $remainingPaths = @($paths | Where-Object { [IO.File]::Exists($_) })
+                $completedCalls = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21,
+                    'stdio.lab.copy-accounted') - $before
+                $stillActive = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 25,
+                    'stdio.lab.copy-active')
+                if (!$remainingPaths.Count -or $remainingPaths.Count -ge $FileCount -or $stillActive) {
+                    throw 'Cancellation did not leave a completed subset of the copy fixture.'
+                }
+                foreach ($path in $remainingPaths) {
+                    if ((Get-FileHash -LiteralPath $path).Hash -ne $expectedHashes[[IO.Path]::GetFileName($path)]) {
+                        throw "Cancellation left an incomplete file: $path"
+                    }
+                }
+                $cancelActions = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 67,
+                    'stdio.lab.copy-progress-cancel-actions')
+                if ($completedCalls -ne ($remainingPaths.Count + 1) -or !$cancelActions -or
+                    [IO.Directory]::GetFiles($source).Count -ne $FileCount) {
+                    throw 'Cancellation did not preserve the expected copy and source state.'
+                }
+                [pscustomobject]@{
+                    Round = $round
+                    RequestedFiles = $FileCount
+                    CompletedFiles = $remainingPaths.Count
+                    AccountedNativeCalls = $completedCalls
+                    CancelActions = $cancelActions
+                    PasteToCancelMs = [Math]::Round($cancelAt, 2)
+                }
+                continue
+            }
             $elapsed = Wait-Observed {
                 if ($transfer -eq 'Move' -and [IO.Directory]::Exists($source)) { return }
                 foreach ($path in $paths) {
