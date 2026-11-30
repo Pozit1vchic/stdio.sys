@@ -791,7 +791,7 @@ static volatile LONG64 copy_finished;
 static volatile LONG copy_profile, copy_profile_peak;
 static volatile LONG copy_observe_progress, copy_progress_calls, copy_progress_other_thread, copy_progress_chunk_starts;
 static volatile LONG copy_progress_unexpected;
-static volatile LONG copy_slow_progress, copy_progress_cancel_actions;
+static volatile LONG copy_slow_progress, copy_progress_cancel_actions, copy_progress_pause_actions;
 static volatile LONG64 copy_profile_first, copy_profile_ticks;
 static volatile LONG64 copy_queue_ticks, copy_queue_finished, copy_item_ticks;
 static volatile LONG copy_queue_count, copy_item_count;
@@ -821,12 +821,15 @@ static COPYFILE2_MESSAGE_ACTION CALLBACK probe_copy_progress(const COPYFILE2_MES
         Sleep(30);
     SetLastError(last);
     COPYFILE2_MESSAGE_ACTION action = probe->callback(message, probe->context);
-    if ((start && action != COPYFILE2_PROGRESS_CONTINUE) || action == COPYFILE2_PROGRESS_CANCEL) {
+    if ((start && action != COPYFILE2_PROGRESS_CONTINUE) || action == COPYFILE2_PROGRESS_CANCEL ||
+        action == COPYFILE2_PROGRESS_PAUSE) {
         last = GetLastError();
         if (start && action != COPYFILE2_PROGRESS_CONTINUE)
             InterlockedIncrement(&copy_progress_unexpected);
         if (action == COPYFILE2_PROGRESS_CANCEL)
             InterlockedIncrement(&copy_progress_cancel_actions);
+        if (action == COPYFILE2_PROGRESS_PAUSE)
+            InterlockedIncrement(&copy_progress_pause_actions);
         SetLastError(last);
     }
     return action;
@@ -1439,6 +1442,7 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                     InterlockedExchange(&copy_progress_chunk_starts, 0);
                     InterlockedExchange(&copy_progress_unexpected, 0);
                     InterlockedExchange(&copy_progress_cancel_actions, 0);
+                    InterlockedExchange(&copy_progress_pause_actions, 0);
                     InterlockedExchange(&copy_observe_progress, TRUE);
                     result = ERROR_SUCCESS;
                 }
@@ -1461,6 +1465,9 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == copy_window && message->lParam == 67) {
                 SetPropW(message->hwnd, L"stdio.lab.copy-progress-cancel-actions",
                          (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_cancel_actions) + 1));
+            } else if (message->hwnd == copy_window && message->lParam == 68) {
+                SetPropW(message->hwnd, L"stdio.lab.copy-progress-pause-actions",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&copy_progress_pause_actions) + 1));
             }
         }
     }

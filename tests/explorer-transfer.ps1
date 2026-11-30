@@ -10,6 +10,7 @@ param(
     [switch]$CheckCopyMetadata,
     [switch]$ObserveCopyProgress,
     [switch]$CheckCopyCancellation,
+    [switch]$CheckCopyPause,
     [switch]$CompareClipboardParents,
     [switch]$CheckCollision,
     [switch]$FlatSelection,
@@ -33,11 +34,13 @@ if ($CheckCopyMetadata -and (!$KeyboardShortcuts -or $SourceBuildDirectory)) {
 if ($ObserveCopyProgress -and !$ProfileCopyPhases) {
     throw 'Progress observation requires phase profiling.'
 }
-if ($CheckCopyCancellation -and (!$ObserveCopyProgress -or !$KeyboardShortcuts -or $FileCount -lt 128)) {
-    throw 'Cancellation requires keyboard copy with progress observation and at least 128 test files.'
+if (($CheckCopyCancellation -or $CheckCopyPause) -and
+    (!$ObserveCopyProgress -or !$KeyboardShortcuts -or $FileCount -lt 128 -or
+        ($CheckCopyCancellation -and $CheckCopyPause))) {
+    throw 'Select one progress action with keyboard copy, progress observation and at least 128 test files.'
 }
 if ($CompareClipboardParents -and (!$CheckCopyMetadata -or !$ProfileCopyPhases -or
-    $CheckCopyCancellation -or $FileCount % 2 -or $Rounds % 4)) {
+    $CheckCopyCancellation -or $CheckCopyPause -or $FileCount % 2 -or $Rounds % 4)) {
     throw 'Clipboard parent comparison requires phase profiling, metadata checks and balanced rounds.'
 }
 if ($Recycle -and $ClipboardVerbs) { throw 'Choose recycle or clipboard transfer.' }
@@ -318,14 +321,14 @@ function Wait-CopyAccounting([long]$Before, [int]$Minimum) {
     } 'Explorer did not account for the expected native copies.'
 }
 
-function Find-CopyCancelButton([string]$FixtureName) {
+function Find-CopyProgressButton([string]$FixtureName, [string]$AutomationId) {
     $classProperty = [Windows.Automation.AutomationElement]::ClassNameProperty
     $idProperty = [Windows.Automation.AutomationElement]::AutomationIdProperty
     $windowCondition = New-Object Windows.Automation.PropertyCondition($classProperty, 'OperationStatusWindow')
     $tileCondition = New-Object Windows.Automation.PropertyCondition($classProperty, 'OperationTileDialog')
     $sourceCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltFirstLocation')
     $destinationCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltSecondLocation')
-    $cancelCondition = New-Object Windows.Automation.PropertyCondition($idProperty, 'eltCancelButton')
+    $buttonCondition = New-Object Windows.Automation.PropertyCondition($idProperty, $AutomationId)
     $desktop = [Windows.Automation.AutomationElement]::RootElement
     foreach ($dialog in $desktop.FindAll('Children', $windowCondition)) {
         try {
@@ -334,10 +337,19 @@ function Find-CopyCancelButton([string]$FixtureName) {
                 $destinationLink = $tile.FindFirst('Descendants', $destinationCondition)
                 if ($sourceLink -and $destinationLink -and $sourceLink.Current.Name -ceq $FixtureName -and
                     $destinationLink.Current.Name -ceq $FixtureName) {
-                    return $tile.FindFirst('Descendants', $cancelCondition)
+                    return $tile.FindFirst('Descendants', $buttonCondition)
                 }
             }
         } catch [Windows.Automation.ElementNotAvailableException] {}
+    }
+}
+
+function Invoke-CopyProgressButton($Button) {
+    $pattern = $null
+    if ($Button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $pattern.Invoke()
+    } else {
+        $Button.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
     }
 }
 
@@ -401,7 +413,7 @@ try {
                 'stdio.lab.copy-phase-install')
             if ($install) { throw "Copy phase profiling refused to install, Win32 error $install." }
         }
-        if ($CheckCopyCancellation) {
+        if ($CheckCopyCancellation -or $CheckCopyPause) {
             [void][ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 66,
                 'stdio.lab.copy-slow-progress')
         }
@@ -572,7 +584,7 @@ try {
                 $before = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21, 'stdio.lab.copy-accounted')
             }
             $fixtureName = if ($CompareClipboardParents) { 'stdio-copy-search-' + [guid]::NewGuid().ToString('N') }
-                           elseif ($CheckCopyCancellation) { 'stdio-cancel-' + [guid]::NewGuid().ToString('N') }
+                           elseif ($CheckCopyCancellation -or $CheckCopyPause) { 'stdio-progress-' + [guid]::NewGuid().ToString('N') }
                            else { "$transfer-$round" }
             $source = Join-Path $sourceRoot $fixtureName
             $output = Join-Path $target $fixtureName
@@ -681,15 +693,10 @@ try {
             else { $destination.MoveHere($source) }
 
             if ($CheckCopyCancellation) {
-                $cancel = Wait-Observed { Find-CopyCancelButton $fixtureName } 'The fixture copy progress tile did not appear.'
+                $cancel = Wait-Observed { Find-CopyProgressButton $fixtureName 'eltCancelButton' } 'The fixture copy progress tile did not appear.'
                 $cancelAt = $watch.Elapsed.TotalMilliseconds
-                $pattern = $null
-                if ($cancel.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-                    $pattern.Invoke()
-                } else {
-                    $cancel.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle()
-                }
-                [void](Wait-Observed { !(Find-CopyCancelButton $fixtureName) } 'The fixture copy progress tile did not close.')
+                Invoke-CopyProgressButton $cancel
+                [void](Wait-Observed { !(Find-CopyProgressButton $fixtureName 'eltCancelButton') } 'The fixture copy progress tile did not close.')
                 Start-Sleep -Milliseconds 600
                 $remainingPaths = @($paths | Where-Object { [IO.File]::Exists($_) })
                 $completedCalls = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21,
@@ -719,6 +726,36 @@ try {
                     PasteToCancelMs = [Math]::Round($cancelAt, 2)
                 }
                 continue
+            }
+            if ($CheckCopyPause) {
+                $pause = Wait-Observed { Find-CopyProgressButton $fixtureName 'eltPauseButton' } 'The fixture pause control did not appear.'
+                $pauseLabel = $pause.Current.Name
+                $pauseAt = $watch.Elapsed.TotalMilliseconds
+                Invoke-CopyProgressButton $pause
+                try {
+                    [void](Wait-Observed {
+                        $control = Find-CopyProgressButton $fixtureName 'eltPauseButton'
+                        if ($control -and $control.Current.Name -ne $pauseLabel -and
+                            ![ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 25, 'stdio.lab.copy-active')) {
+                            $true
+                        }
+                    } 'Explorer did not reach the paused state between copy calls.')
+                    $pauseSettled = $watch.Elapsed.TotalMilliseconds
+                    $pausedCount = [IO.Directory]::GetFiles($output).Count
+                    $pausedCalls = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21,
+                        'stdio.lab.copy-accounted')
+                    Start-Sleep -Milliseconds 500
+                    if (!$pausedCount -or $pausedCount -ge $FileCount -or
+                        [IO.Directory]::GetFiles($output).Count -ne $pausedCount -or
+                        [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 21,
+                            'stdio.lab.copy-accounted') -ne $pausedCalls) {
+                        throw 'The paused operation did not hold its partial result.'
+                    }
+                } finally {
+                    $resume = Find-CopyProgressButton $fixtureName 'eltPauseButton'
+                    if ($resume -and $resume.Current.Name -ne $pauseLabel) { Invoke-CopyProgressButton $resume }
+                }
+                $resumeAt = $watch.Elapsed.TotalMilliseconds
             }
             $elapsed = Wait-Observed {
                 if ($transfer -eq 'Move' -and [IO.Directory]::Exists($source)) { return }
@@ -795,6 +832,18 @@ try {
             }
             if ($CheckCopyMetadata) {
                 $result | Add-Member -NotePropertyName CopyMetadataVerified -NotePropertyValue $true
+            }
+            if ($CheckCopyPause) {
+                $pauseActions = [ExplorerProcessProbe]::LabCommand([IntPtr]$view.HWND, $owner, $labPath, 68,
+                    'stdio.lab.copy-progress-pause-actions')
+                $result | Add-Member -NotePropertyMembers @{
+                    PasteToPauseMs = [Math]::Round($pauseAt, 2)
+                    PauseToIdleMs = [Math]::Round($pauseSettled - $pauseAt, 2)
+                    FilesWhilePaused = $pausedCount
+                    CallsWhilePaused = $pausedCalls - $before
+                    PauseActions = $pauseActions
+                    PauseToResumeMs = [Math]::Round($resumeAt - $pauseAt, 2)
+                }
             }
             if ($CompareClipboardParents) {
                 $result | Add-Member -NotePropertyMembers @{
