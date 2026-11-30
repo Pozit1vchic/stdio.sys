@@ -5,6 +5,7 @@
 #include "native_stat.h"
 #include <shlobj.h>
 #include <winioctl.h>
+#include <winternl.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <wchar.h>
@@ -15,10 +16,13 @@
 #define NAME_BLOCK_UNITS (32 * 1024)
 #define SEARCH_BATCH_SIZE 512
 #define SEARCH_WORKERS 4
-#define EXACT_INDEX_BYTES (8 * 1024 * 1024)
+#define EXACT_INDEX_BYTES (24 * 1024 * 1024)
 #define NOTIFICATION_BYTES (64 * 1024)
 #define MAX_DIRTY_DIRECTORIES 16
 #define SHELL_SNAPSHOT_ENTRIES 100000
+
+NTSYSAPI NTSTATUS NTAPI RtlHashUnicodeString(const UNICODE_STRING *string, BOOLEAN ignore_case,
+                                           ULONG algorithm, ULONG *hash);
 
 typedef struct {
     DWORDLONG id;
@@ -51,7 +55,8 @@ typedef struct {
     size_t file_capacity;
     size_t file_count;
     const INDEX_ENTRY **exact_names;
-    size_t exact_count;
+    ULONG *exact_offsets;
+    size_t exact_buckets;
     BOOL exact_attempted;
     NAME_BLOCK *file_names;
     size_t file_name_units, stale_name_units;
@@ -108,8 +113,10 @@ static size_t entry_slot(const INDEX_ENTRY *entries, size_t capacity, DWORDLONG 
 static void clear_exact_names(INDEX *index)
 {
     free(index->exact_names);
+    free(index->exact_offsets);
     index->exact_names = NULL;
-    index->exact_count = 0;
+    index->exact_offsets = NULL;
+    index->exact_buckets = 0;
     index->exact_attempted = FALSE;
 }
 
@@ -474,50 +481,68 @@ static DWORD number(const wchar_t *value, ULONGLONG *out, wchar_t **end)
     return errno ? ERROR_INVALID_PARAMETER : ERROR_SUCCESS;
 }
 
-static int compare_exact_names(const void *left, const void *right)
+static size_t exact_bucket(const INDEX *index, const wchar_t *name)
 {
-    const INDEX_ENTRY *const *first = left, *const *second = right;
-    return CompareStringOrdinal((*first)->name, -1, (*second)->name, -1, TRUE) - CSTR_EQUAL;
+    UNICODE_STRING string;
+    ULONG hash = 0;
+    RtlInitUnicodeString(&string, name);
+    RtlHashUnicodeString(&string, TRUE, 0, &hash);
+    hash ^= hash >> 16;
+    hash *= 0x7feb352dUL;
+    hash ^= hash >> 15;
+    return hash & (index->exact_buckets - 1);
+}
+
+static void exact_index_pass(INDEX *index, const INDEX_ENTRY *entries, size_t count, BOOL fill)
+{
+    for (size_t i = 0; i < count; ++i) {
+        const INDEX_ENTRY *entry = &entries[i];
+        if (!entry->name || (!index->shell_scope && (entry->attributes & FILE_ATTRIBUTE_DIRECTORY)))
+            continue;
+        ULONG *offset = &index->exact_offsets[exact_bucket(index, entry->name)];
+        if (fill)
+            index->exact_names[--*offset] = entry;
+        else
+            ++*offset;
+    }
 }
 
 static void build_exact_names(INDEX *index, const INDEX_ENTRY *entries, size_t count)
 {
     const size_t maximum = index->directory ? index->file_count + (index->shell_scope ? index->live : 0) :
                                              index->live;
-    size_t i;
+    size_t buckets = 1, table_bytes;
+    ULONG end = 0;
     if (index->exact_attempted)
         return;
     index->exact_attempted = TRUE;
     if (!maximum || maximum > EXACT_INDEX_BYTES / sizeof(*index->exact_names))
         return;
-    index->exact_names = malloc(maximum * sizeof(*index->exact_names));
-    if (!index->exact_names)
+    while (buckets * 4 < maximum)
+        buckets *= 2;
+    table_bytes = (buckets + 1) * sizeof(*index->exact_offsets);
+    if (maximum > (EXACT_INDEX_BYTES - table_bytes) / sizeof(*index->exact_names))
         return;
-    for (i = 0; i < count; ++i) {
-        if (entries[i].name && !(entries[i].attributes & FILE_ATTRIBUTE_DIRECTORY))
-            index->exact_names[index->exact_count++] = &entries[i];
+    index->exact_names = malloc(maximum * sizeof(*index->exact_names));
+    index->exact_offsets = calloc(buckets + 1, sizeof(*index->exact_offsets));
+    if (!index->exact_names || !index->exact_offsets) {
+        clear_exact_names(index);
+        index->exact_attempted = TRUE;
+        return;
     }
-    if (index->shell_scope) {
-        for (i = 0; i < index->capacity; ++i) {
-            if (index->entries[i].name)
-                index->exact_names[index->exact_count++] = &index->entries[i];
-        }
+    index->exact_buckets = buckets;
+    exact_index_pass(index, entries, count, FALSE);
+    if (index->shell_scope)
+        exact_index_pass(index, index->entries, index->capacity, FALSE);
+    for (size_t i = 0; i < buckets; ++i) {
+        end += index->exact_offsets[i];
+        index->exact_offsets[i] = end;
     }
-    qsort(index->exact_names, index->exact_count, sizeof(*index->exact_names), compare_exact_names);
-}
-
-static size_t exact_name_bound(const INDEX *index, const wchar_t *name, BOOL upper)
-{
-    size_t first = 0, end = index->exact_count;
-    while (first < end) {
-        size_t middle = first + (end - first) / 2;
-        int order = CompareStringOrdinal(index->exact_names[middle]->name, -1, name, -1, TRUE);
-        if (order == CSTR_LESS_THAN || (upper && order == CSTR_EQUAL))
-            first = middle + 1;
-        else
-            end = middle;
-    }
-    return first;
+    index->exact_offsets[buckets] = end;
+    /* Fill backwards so each exclusive end becomes the bucket's start. */
+    exact_index_pass(index, entries, count, TRUE);
+    if (index->shell_scope)
+        exact_index_pass(index, index->entries, index->capacity, TRUE);
 }
 
 static DWORD search(INDEX *index, wchar_t *mode, wchar_t *value, BOOL count_only)
@@ -535,7 +560,7 @@ static DWORD search(INDEX *index, wchar_t *mode, wchar_t *value, BOOL count_only
     BOOL by_size = !wcscmp(mode, L"size"), by_path = !wcscmp(mode, L"path");
     BOOL by_ext = !wcscmp(mode, L"ext");
     BOOL by_exact = !wcscmp(mode, L"name-exact");
-    BOOL exact_sorted = FALSE;
+    BOOL exact_indexed = FALSE;
     SEARCH_QUERY query = { index, by_path ? value : NULL, 0, MAXULONGLONG };
     DWORD required = 0;
     LARGE_INTEGER start, end, frequency;
@@ -560,13 +585,14 @@ static DWORD search(INDEX *index, wchar_t *mode, wchar_t *value, BOOL count_only
     if (by_exact) {
         build_exact_names(index, entries, count);
         if (index->exact_names) {
-            first = exact_name_bound(index, value, FALSE);
-            count = exact_name_bound(index, value, TRUE);
-            exact_sorted = TRUE;
+            size_t bucket = exact_bucket(index, value);
+            first = index->exact_offsets[bucket];
+            count = index->exact_offsets[bucket + 1];
+            exact_indexed = TRUE;
         }
     }
     for (i = first; i < count; ++i) {
-        const INDEX_ENTRY *entry = exact_sorted ? index->exact_names[i] : &entries[i];
+        const INDEX_ENTRY *entry = exact_indexed ? index->exact_names[i] : &entries[i];
         const wchar_t *path;
         ULONGLONG size;
         if (!entry->name || (entry->attributes & FILE_ATTRIBUTE_DIRECTORY))
@@ -576,7 +602,7 @@ static DWORD search(INDEX *index, wchar_t *mode, wchar_t *value, BOOL count_only
             if (!dot || CompareStringOrdinal(dot + 1, -1, value, -1, TRUE) != CSTR_EQUAL)
                 continue;
         } else if (by_exact) {
-            if (!exact_sorted && CompareStringOrdinal(entry->name, -1, value, -1, TRUE) != CSTR_EQUAL)
+            if (CompareStringOrdinal(entry->name, -1, value, -1, TRUE) != CSTR_EQUAL)
                 continue;
         } else if (!by_path && !by_size && ((entry->name_signature & required) != required ||
                                           !contains(entry->name, value))) {
@@ -1156,7 +1182,7 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     PIDLIST_ABSOLUTE *ids = NULL;
     IShellItemArray *array = NULL;
     wchar_t *buffer = NULL;
-    size_t first, count, parsed = 0;
+    size_t first = 0, last = 0, count = 0, parsed = 0;
     DWORD error;
     HRESULT hr = S_FALSE;
     if (!uses_process_token())
@@ -1169,8 +1195,15 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     build_exact_names(index, index->files, index->file_count);
     if ((index->file_count || index->live) && !index->exact_names)
         return E_OUTOFMEMORY;
-    first = exact_name_bound(index, name, FALSE);
-    count = exact_name_bound(index, name, TRUE) - first;
+    if (index->exact_names) {
+        size_t bucket = exact_bucket(index, name);
+        first = index->exact_offsets[bucket];
+        last = index->exact_offsets[bucket + 1];
+        for (size_t i = first; i < last; ++i) {
+            if (CompareStringOrdinal(index->exact_names[i]->name, -1, name, -1, TRUE) == CSTR_EQUAL)
+                ++count;
+        }
+    }
     if (count) {
         ids = calloc(count, sizeof(*ids));
         buffer = malloc(PATH_CHARS * sizeof(*buffer));
@@ -1178,11 +1211,14 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
             hr = E_OUTOFMEMORY;
             goto done;
         }
-        for (; parsed < count; ++parsed) {
-            const INDEX_ENTRY *entry = index->exact_names[first + parsed];
+        for (size_t i = first; i < last; ++i) {
+            const INDEX_ENTRY *entry = index->exact_names[i];
+            if (CompareStringOrdinal(entry->name, -1, name, -1, TRUE) != CSTR_EQUAL)
+                continue;
             hr = verified_item_id(index, entry, buffer, &ids[parsed]);
             if (FAILED(hr))
                 goto done;
+            ++parsed;
         }
         hr = SHCreateShellItemArrayFromIDLists((UINT)count, (PCIDLIST_ABSOLUTE *)ids, &array);
     }

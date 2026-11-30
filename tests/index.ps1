@@ -87,6 +87,15 @@ try {
     } finally {
         [IO.Directory]::Delete($junction)
     }
+    $sigma = Join-Path $right ('case-' + [char]0x03C3 + '.txt')
+    $newParent = Join-Path $fixture 'case-alias'
+    [void][IO.Directory]::CreateDirectory($newParent)
+    $finalSigma = Join-Path $newParent ('case-' + [char]0x03C2 + '.txt')
+    [IO.File]::WriteAllText($sigma, 'unicode case pair')
+    New-Item -ItemType HardLink -Path $finalSigma -Target $sigma | Out-Null
+    Assert-Count ('name-exact CASE-' + [char]0x03A3 + '.TXT') 1
+    Assert-Count ('name-exact case-' + [char]0x03C2 + '.txt') 1
+    Assert-Count ('name-exact case-' + [char]0x03C2 + '.txt.bak') 0
     $writer.WriteLine('quit')
     if (!$process.WaitForExit(5000) -or $process.ExitCode) {
         throw 'The index process did not exit successfully.'
