@@ -240,6 +240,7 @@ static BOOL search_previous_complete;
 static volatile LONG search_adaptive;
 static volatile LONG search_timer_last;
 static volatile LONG grep_generation;
+static volatile LONG64 grep_first_next;
 
 typedef struct {
     IEnumIDList iface;
@@ -302,6 +303,11 @@ static HRESULT WINAPI indexed_next(IEnumIDList *enumerator, ULONG count, PITEMID
     list->position += available;
     if (fetched)
         *fetched = available;
+    if (available && !ReadAcquire64(&grep_first_next)) {
+        LARGE_INTEGER now;
+        if (QueryPerformanceCounter(&now) && list->generation == ReadAcquire(&grep_generation))
+            InterlockedCompareExchange64(&grep_first_next, now.QuadPart, 0);
+    }
     return available == count ? S_OK : S_FALSE;
 }
 
@@ -1305,6 +1311,7 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 InterlockedExchange(&grep_status, E_PENDING);
                 InterlockedExchange64(&grep_lookup_us, 0);
                 InterlockedExchange64(&grep_candidates_ready, 0);
+                InterlockedExchange64(&grep_first_next, 0);
                 SetPropW(message->hwnd, L"stdio.lab.index-mode", (HANDLE)(UINT_PTR)1);
             } else if (message->hwnd == search_window && message->lParam == 33) {
                 SetPropW(message->hwnd, L"stdio.lab.index-hits",
@@ -1331,6 +1338,9 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 54) {
                 SetPropW(message->hwnd, L"stdio.lab.index-ready-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_candidates_ready) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 55) {
+                SetPropW(message->hwnd, L"stdio.lab.index-first-next-tick",
+                         (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
             } else if (message->hwnd == copy_window && message->lParam == 37) {
                 DWORD result = ERROR_BUSY;
                 if (!ReadAcquire(&copy_active)) {

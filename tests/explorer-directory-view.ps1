@@ -15,7 +15,8 @@ param(
     [switch]$CompareSearchIndex,
     [switch]$CheckIndexDirectoryFallback,
     [switch]$CheckIndexRename,
-    [switch]$CheckIndexNested
+    [switch]$CheckIndexNested,
+    [switch]$MeasureIndexConsumption
 )
 
 # Run with Windows PowerShell -STA from an interactive desktop.
@@ -55,6 +56,10 @@ if ($CheckIndexRename -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallbac
 if ($CheckIndexNested -and (!$CompareSearchIndex -or $CheckIndexDirectoryFallback -or
     $CheckIndexRename -or $CheckSearchReplacement)) {
     throw 'The nested match requires an otherwise unmodified index comparison.'
+}
+if ($MeasureIndexConsumption -and (!$CompareSearchIndex -or $CheckSearchReplacement -or
+    $CheckIndexDirectoryFallback -or $CheckIndexNested)) {
+    throw 'Index consumption timing requires a single indexed directory and no query replacement.'
 }
 if ($LabSearchDll) {
     if ($SearchRename) { throw 'Use a separate run for rename and the search timer.' }
@@ -474,6 +479,22 @@ try {
                     throw "Unexpected index ready time: $readyMs ms."
                 }
                 $result.IndexReadyToFirstItemMs = [Math]::Round($sample.First - $readyMs, 2)
+                if ($MeasureIndexConsumption) {
+                    $next = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 55,
+                        'stdio.lab.index-first-next-tick')
+                    $nextMs = ($next - $inputTick) * 1000 / [double][Diagnostics.Stopwatch]::Frequency
+                    if ($next -lt $ready -or $nextMs -gt $sample.First) {
+                        throw "Unexpected first indexed item delivery time: $nextMs ms."
+                    }
+                    $readyToNext = [Math]::Round($nextMs - $readyMs, 2)
+                    $nextToItem = [Math]::Round($sample.First - $nextMs, 2)
+                }
+            }
+            if ($MeasureIndexConsumption) {
+                $result | Add-Member -NotePropertyMembers @{
+                    IndexReadyToFirstNextMs = $(if ($indexHits -eq 1) { $readyToNext })
+                    IndexFirstNextToFirstItemMs = $(if ($indexHits -eq 1) { $nextToItem })
+                }
             }
         }
         if ($SearchRename) {
