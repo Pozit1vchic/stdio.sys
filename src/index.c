@@ -957,7 +957,7 @@ static DWORD check_watch_identity(const INDEX *index)
     if (error)
         return error;
     if (current_id != index->watched_root || current_volume != index->watched_volume)
-        return ERROR_RETRY;
+        return ERROR_FILE_INVALID;
     return ERROR_SUCCESS;
 }
 
@@ -1073,22 +1073,29 @@ static DWORD commands(INDEX *index, const wchar_t *storage_path)
     return error;
 }
 
-static DWORD open_directory_scope(DIRECTORY_SEARCH *scope, const wchar_t *input)
+static void stop_directory_watch(INDEX *index)
+{
+    if (index->watch_pending) {
+        DWORD bytes;
+        CancelIoEx(index->directory_watch, &index->notification);
+        GetOverlappedResult(index->directory_watch, &index->notification, &bytes, TRUE);
+        index->watch_pending = FALSE;
+    }
+    if (index->directory_watch != INVALID_HANDLE_VALUE) {
+        CloseHandle(index->directory_watch);
+        index->directory_watch = INVALID_HANDLE_VALUE;
+    }
+}
+
+static DWORD start_directory_watch(DIRECTORY_SEARCH *scope)
 {
     INDEX *index = &scope->index;
-    wchar_t *path = scope->path = malloc(PATH_CHARS * sizeof(*path));
+    wchar_t *path = scope->path;
     BY_HANDLE_FILE_INFORMATION identity;
-    DWORD length, error;
-    if (!path)
-        return ERROR_NOT_ENOUGH_MEMORY;
-    memcpy(path, L"\\\\?\\", 4 * sizeof(*path));
-    length = GetFullPathNameW(input, PATH_CHARS - 4, path + 4, NULL);
-    if (!length || length >= PATH_CHARS - 4 || length < 3 || path[5] != L':' || path[6] != L'\\')
-        return length ? ERROR_INVALID_NAME : GetLastError();
-    while (length > 3 && path[length + 3] == L'\\')
-        path[--length + 4] = 0;
-    index->directory = path + 4;
-    index->watch_path = path;
+    DWORD error;
+
+    /* Finish the old read before reusing its OVERLAPPED and notification buffer. */
+    stop_directory_watch(index);
     if (index->shell_scope) {
         wchar_t fs[16];
         HANDLE handle;
@@ -1119,6 +1126,24 @@ static DWORD open_directory_scope(DIRECTORY_SEARCH *scope, const wchar_t *input)
     if ((((DWORDLONG)identity.nFileIndexHigh << 32) | identity.nFileIndexLow) != index->watched_root ||
         identity.dwVolumeSerialNumber != index->watched_volume)
         return ERROR_RETRY;
+    return arm_directory_watch(index);
+}
+
+static DWORD open_directory_scope(DIRECTORY_SEARCH *scope, const wchar_t *input)
+{
+    INDEX *index = &scope->index;
+    wchar_t *path = scope->path = malloc(PATH_CHARS * sizeof(*path));
+    DWORD length;
+    if (!path)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(path, L"\\\\?\\", 4 * sizeof(*path));
+    length = GetFullPathNameW(input, PATH_CHARS - 4, path + 4, NULL);
+    if (!length || length >= PATH_CHARS - 4 || length < 3 || path[5] != L':' || path[6] != L'\\')
+        return length ? ERROR_INVALID_NAME : GetLastError();
+    while (length > 3 && path[length + 3] == L'\\')
+        path[--length + 4] = 0;
+    index->directory = path + 4;
+    index->watch_path = path;
     index->notification.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!index->notification.hEvent)
         return GetLastError();
@@ -1130,19 +1155,13 @@ static DWORD open_directory_scope(DIRECTORY_SEARCH *scope, const wchar_t *input)
     if (length == 3)
         scope->prefix[6] = 0;
     index->prefix = scope->prefix;
-    return arm_directory_watch(index);
+    return start_directory_watch(scope);
 }
 
 static void close_directory_scope(DIRECTORY_SEARCH *scope)
 {
     INDEX *index = &scope->index;
-    if (index->watch_pending) {
-        DWORD bytes;
-        CancelIoEx(index->directory_watch, &index->notification);
-        GetOverlappedResult(index->directory_watch, &index->notification, &bytes, TRUE);
-    }
-    if (index->directory_watch != INVALID_HANDLE_VALUE)
-        CloseHandle(index->directory_watch);
+    stop_directory_watch(index);
     if (index->notification.hEvent)
         CloseHandle(index->notification.hEvent);
     clear_entries(index);
@@ -1246,7 +1265,12 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     index = &search->index;
     if (index_cancelled(index))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-    error = snapshot_refresh(index, !search->ready);
+    error = index->watch_pending ? snapshot_refresh(index, !search->ready) : ERROR_FILE_INVALID;
+    if (error == ERROR_FILE_INVALID) {
+        error = start_directory_watch(search);
+        if (!error)
+            error = snapshot_refresh(index, TRUE);
+    }
     if (error || !index->watch_pending) {
         search->ready = FALSE;
         clear_entries(index);

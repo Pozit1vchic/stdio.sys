@@ -5,7 +5,9 @@ param(
     [switch]$Active,
     [switch]$SecondVolumeRoot,
     [switch]$SecondVolumeBranches,
-    [switch]$MutationRounds
+    [switch]$MutationRounds,
+    [switch]$ReplaceBranch,
+    [switch]$ExpectReplacementFallback
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
@@ -13,6 +15,8 @@ $ErrorActionPreference='Stop'
 if ($SecondVolumeRoot -and !$Active) { throw 'Volume-root testing requires the active lab.' }
 if ($SecondVolumeBranches -and !$SecondVolumeRoot) { throw 'Branch testing requires a volume-root scope.' }
 if ($MutationRounds -and !$SecondVolumeRoot) { throw 'Mutation testing requires a volume-root scope.' }
+if ($ReplaceBranch -and (!$MutationRounds -or !$SecondVolumeBranches)) { throw 'Replacement requires branch mutation rounds.' }
+if ($ExpectReplacementFallback -and !$ReplaceBranch) { throw 'Replacement fallback requires a replacement round.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -114,6 +118,7 @@ try {
         [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
     }
     $rounds = if ($MutationRounds) { 'Initial', 'RenamedOldName', 'DeletedOldName', 'RenamedNewName' } else { 'Initial' }
+    if ($ReplaceBranch) { $rounds += 'ReplacedBranch' }
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
@@ -142,6 +147,21 @@ try {
                 $queryName = $renamedName
                 $expectedPaths = @($renamedLink)
                 $forbiddenPaths = @($source, $other, $extraFile, $stockFile, $unsupportedFile)
+            }
+            'ReplacedBranch' {
+                $retired = Join-Path $unsupported 'retired'
+                [IO.Directory]::Move($second, $retired)
+                $secondCreated = $false
+                $extraFolder = Join-Path $retired 'nested'
+                $renamedLink = Join-Path $extraFolder $renamedName
+                [void](New-Item -ItemType Directory -Path $second)
+                $secondCreated = $true
+                $queryName = "$tag-replacement.txt"
+                $replacement = Join-Path $second $queryName
+                [IO.File]::WriteAllText($replacement, 'new directory identity')
+                $expectedPaths = @($replacement)
+                $forbiddenPaths = @($source, $other, $extraFile, $renamedLink, $stockFile, $unsupportedFile)
+                $expectedBranchHits = if ($ExpectReplacementFallback) { 0 } else { 1 }
             }
         }
         $view.Navigate2('shell:MyComputerFolder')
@@ -207,7 +227,7 @@ try {
         $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -ne 'Initial') { 0 } else { 1 }
         $volumeFallback = $SecondVolumeRoot -and !$secondHits -and
             $secondAttempts -eq $expectedRootAttempts -and $secondSkipped -gt 0
-        $needsFirstHit = $phase -ne 'RenamedNewName'
+        $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch'
         if ($found.Count -ne $expectedPaths.Count -or
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
             (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
@@ -224,9 +244,10 @@ try {
                 $available = $fullRefreshes -lt 4294967294 -and $refreshedDirectories -lt 4294967294
                 if (!$available) { Start-Sleep -Milliseconds 20 }
             } while (!$available -and $clock.ElapsedMilliseconds -lt 2000)
-            if (!$available -or $fullRefreshes -ne 1 -or
+            $expectedFull = if ($phase -eq 'ReplacedBranch' -and !$ExpectReplacementFallback) { 2 } else { 1 }
+            if (!$available -or $fullRefreshes -ne $expectedFull -or
                 ($phase -eq 'RenamedOldName' -and $refreshedDirectories -lt 1) -or
-                ($phase -in 'DeletedOldName','RenamedNewName' -and $refreshedDirectories -lt 2)) {
+                ($phase -in 'DeletedOldName','RenamedNewName','ReplacedBranch' -and $refreshedDirectories -lt 2)) {
                 throw ("Unexpected snapshot stats for {0}: full {1}, local {2}." -f $phase, $fullRefreshes, $refreshedDirectories)
             }
         }
@@ -247,6 +268,7 @@ try {
             PrivateBytes=$proc.PrivateMemorySize64
             FirstScopeMs=$foundAt[$source]
             SecondScopeMs=$foundAt[$other]
+            ReplacementResultMs=$(if ($replacement) { $foundAt[$replacement] } else { $null })
             ExplorerPID=$owner
             Root=$computer
             Query=$query
@@ -280,9 +302,10 @@ try {
     if($view){$view.Quit()}
     if($source){[IO.File]::Delete($source)}
     if($other){[IO.File]::Delete($other)}
-    if ($extraFile) { [IO.File]::Delete($extraFile) }
+    if ($extraFile -and [IO.File]::Exists($extraFile)) { [IO.File]::Delete($extraFile) }
     if ($renamedLink) { [IO.File]::Delete($renamedLink) }
     if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
+    if ($retired -and [IO.Directory]::Exists($retired)) { [IO.Directory]::Delete($retired) }
     if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
     if ($junctionTarget -and [IO.Directory]::Exists($junctionTarget)) { [IO.Directory]::Delete($junctionTarget) }
     if ($unsupportedFile) { [IO.File]::Delete($unsupportedFile) }
@@ -293,6 +316,7 @@ try {
         catch [IO.IOException] {}
     }
     if(!$dll -or ![IO.File]::Exists($dll)){[IO.Directory]::Delete($first)}
+    if ($replacement) { [IO.File]::Delete($replacement) }
     if($secondCreated){[IO.Directory]::Delete($second)}
     if($stock){
         if($stockFile){[IO.File]::Delete($stockFile)}
