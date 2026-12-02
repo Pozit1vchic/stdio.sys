@@ -73,7 +73,59 @@ static BOOL cancel_search_on_probe(void *context)
     return !*remaining;
 }
 
-static BOOL directory_search_test(PCWSTR root, PCWSTR original)
+static BOOL combine_search_test(IQueryParser *parser, PCWSTR second_parent, PCWSTR child, PCWSTR same_name)
+{
+    WCHAR other[MAX_PATH], alias[MAX_PATH], moved[MAX_PATH];
+    DIRECTORY_SEARCH *scopes[4] = {0};
+    IQuerySolution *solution = NULL;
+    ICondition *condition = NULL;
+    IShellItemArray *items = NULL, *before;
+    PCWSTR exact = L"System.FileName:=\"ТЕСТ.txt\"";
+    unsigned cancel = 1;
+    BOOL renamed = FALSE, ok = FALSE;
+    if (swprintf_s(other, ARRAYSIZE(other), L"%ls\\search-other", second_parent) < 0 ||
+        swprintf_s(alias, ARRAYSIZE(alias), L"%ls\\тест.txt", other) < 0 ||
+        swprintf_s(moved, ARRAYSIZE(moved), L"%ls\\search-other-renamed", second_parent) < 0 ||
+        !CreateDirectoryW(other, NULL))
+        return FALSE;
+    if (!make_file(alias, "second scope", 12) ||
+        FAILED(directory_search_open(child, &scopes[0])) ||
+        FAILED(directory_search_open(other, &scopes[1])) ||
+        FAILED(directory_search_open(child, &scopes[2])) ||
+        FAILED(IQueryParser_Parse(parser, exact, NULL, &solution)) ||
+        FAILED(IQuerySolution_GetQuery(solution, &condition, NULL)))
+        goto done;
+    scopes[3] = scopes[0];
+    if (directory_search_combine(scopes, ARRAYSIZE(scopes), exact, condition, NULL, NULL, &items) != S_OK ||
+        !shell_results_are(items, same_name, alias))
+        goto done;
+    before = items;
+    if (directory_search_combine(scopes, 2, exact, condition, cancel_search_on_probe, &cancel, &items) !=
+            HRESULT_FROM_WIN32(ERROR_CANCELLED) || items != before)
+        goto done;
+    renamed = MoveFileW(other, moved);
+    if (!renamed || !FAILED(directory_search_combine(scopes, 2, exact, condition, NULL, NULL, &items)) ||
+        items != before)
+        goto done;
+    ok = TRUE;
+done:
+    if (items)
+        IShellItemArray_Release(items);
+    if (condition)
+        ICondition_Release(condition);
+    if (solution)
+        IQuerySolution_Release(solution);
+    directory_search_close(scopes[2]);
+    directory_search_close(scopes[1]);
+    directory_search_close(scopes[0]);
+    if (renamed && !MoveFileW(moved, other))
+        return FALSE;
+    DeleteFileW(alias);
+    RemoveDirectoryW(other);
+    return ok;
+}
+
+static BOOL directory_search_test(PCWSTR root, PCWSTR original, PCWSTR second_parent)
 {
     wchar_t renamed[MAX_PATH], child[MAX_PATH], same_name[MAX_PATH];
     DIRECTORY_SEARCH *search = NULL;
@@ -93,6 +145,7 @@ static BOOL directory_search_test(PCWSTR root, PCWSTR original)
                                 &IID_IQueryParserManager, (void **)&manager)) ||
         FAILED(IQueryParserManager_CreateLoadedParser(manager, L"SystemIndex", GetUserDefaultUILanguage(),
                                                        &IID_IQueryParser, (void **)&parser)) ||
+        !combine_search_test(parser, second_parent, child, same_name) ||
         FAILED(directory_search_open(root, &search)) ||
         query_shell_index_as(parser, search, exact, exact, cancel_search_on_probe, &cancel_at_snapshot,
                              &items) != HRESULT_FROM_WIN32(ERROR_CANCELLED) || items ||
@@ -472,7 +525,7 @@ int wmain(int argc, wchar_t **argv)
     HANDLE lock = INVALID_HANDLE_VALUE;
     DWORD chars, collision;
     int status = 1;
-    if (argc != 2 || FAILED(CoCreateGuid(&guid)))
+    if ((argc != 2 && argc != 3) || FAILED(CoCreateGuid(&guid)))
         return 1;
     chars = GetCurrentDirectoryW(ARRAYSIZE(cwd), cwd);
     if (!chars || chars >= ARRAYSIZE(cwd))
@@ -494,7 +547,7 @@ int wmain(int argc, wchar_t **argv)
         fputws(L"Enumeration, hard link or Explorer command failed.\n", stderr);
         goto cleanup;
     }
-    if (!directory_search_test(root, source)) {
+    if (!directory_search_test(root, source, argc == 3 ? argv[2] : root)) {
         fputws(L"Exact Shell result or refresh after rename failed.\n", stderr);
         goto cleanup;
     }

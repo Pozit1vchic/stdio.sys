@@ -26,3 +26,11 @@ HRESULT directory_search_condition(DIRECTORY_SEARCH *search, PCWSTR query, ICond
 HRESULT directory_search_visit(DIRECTORY_SEARCH *search, PCWSTR query, ICondition *condition,
                                DIRECTORY_SEARCH_CANCEL cancelled, void *cancel_context,
                                DIRECTORY_SEARCH_MATCH match, void *match_context);
+
+/* Combines up to eight already opened local NTFS scopes. An exact leaf is required.
+   The caller serializes access to all scopes and owns the returned array.
+   A failure or an empty result leaves the output untouched. More than 256 unique
+   results, a changed scope or a cancelled query are reported for stock fallback. */
+HRESULT directory_search_combine(DIRECTORY_SEARCH *const *scopes, size_t count, PCWSTR query,
+                                 ICondition *condition, DIRECTORY_SEARCH_CANCEL cancelled,
+                                 void *context, IShellItemArray **items);

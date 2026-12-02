@@ -949,18 +949,26 @@ static DWORD refresh_changed_directories(INDEX *index, DIRECTORY_CHANGES *change
     return error;
 }
 
-static DWORD snapshot_refresh(INDEX *index, BOOL initial)
+static DWORD check_watch_identity(const INDEX *index)
 {
-    unsigned attempt;
     DWORDLONG current_id;
     DWORD current_volume;
-    if (index_cancelled(index))
-        return ERROR_CANCELLED;
     DWORD error = directory_identity(index->watch_path, &current_id, &current_volume);
     if (error)
         return error;
     if (current_id != index->watched_root || current_volume != index->watched_volume)
         return ERROR_RETRY;
+    return ERROR_SUCCESS;
+}
+
+static DWORD snapshot_refresh(INDEX *index, BOOL initial)
+{
+    unsigned attempt;
+    if (index_cancelled(index))
+        return ERROR_CANCELLED;
+    DWORD error = check_watch_identity(index);
+    if (error)
+        return error;
     for (attempt = 0; attempt < 3; ++attempt) {
         DIRECTORY_CHANGES changes = {0};
         DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
@@ -1405,6 +1413,95 @@ HRESULT directory_search_visit(DIRECTORY_SEARCH *search, PCWSTR query, IConditio
 {
     return run_search_condition(search, query, condition, TRUE, cancelled, cancel_context,
                                 NULL, match, match_context);
+}
+
+typedef struct {
+    PIDLIST_ABSOLUTE ids[256];
+    UINT count;
+} COMBINED_MATCHES;
+
+static HRESULT collect_scope_match(void *context, PCIDLIST_ABSOLUTE id, PCWSTR path, DWORD attributes)
+{
+    COMBINED_MATCHES *matches = context;
+    (void)path;
+    (void)attributes;
+    for (UINT i = 0; i < matches->count; ++i) {
+        if (ILIsEqual(matches->ids[i], id))
+            return S_OK;
+    }
+    if (matches->count == ARRAYSIZE(matches->ids))
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+    PIDLIST_ABSOLUTE copy = ILCloneFull(id);
+    if (!copy)
+        return E_OUTOFMEMORY;
+    matches->ids[matches->count++] = copy;
+    return S_OK;
+}
+
+HRESULT directory_search_combine(DIRECTORY_SEARCH *const *scopes, size_t count, PCWSTR query,
+                                 ICondition *condition, DIRECTORY_SEARCH_CANCEL cancelled,
+                                 void *context, IShellItemArray **items)
+{
+    COMBINED_MATCHES matches = {0};
+    DIRECTORY_SEARCH *unique[8];
+    size_t unique_count = 0;
+    IShellItemArray *array = NULL;
+    HRESULT hr = S_FALSE;
+    if (!scopes || !count || !query || !condition || !items)
+        return E_INVALIDARG;
+    if (count > ARRAYSIZE(unique))
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    for (size_t i = 0; i < count; ++i) {
+        if (!scopes[i])
+            return E_INVALIDARG;
+        size_t known = 0;
+        while (known < unique_count && unique[known] != scopes[i])
+            ++known;
+        if (known == unique_count)
+            unique[unique_count++] = scopes[i];
+    }
+    for (size_t i = 0; i < unique_count; ++i) {
+        hr = run_search_condition(unique[i], query, condition, FALSE, cancelled, context,
+                                  NULL, collect_scope_match, &matches);
+        if (FAILED(hr))
+            goto done;
+    }
+    if (matches.count) {
+        hr = SHCreateShellItemArrayFromIDLists(matches.count, (PCIDLIST_ABSOLUTE *)matches.ids, &array);
+        if (FAILED(hr))
+            goto done;
+    }
+    /* A scope already read can change while the later scopes are queried. */
+    for (size_t i = 0; i < unique_count; ++i) {
+        DWORD error = check_watch_identity(&unique[i]->index);
+        if (error) {
+            hr = HRESULT_FROM_WIN32(error);
+            goto done;
+        }
+    }
+    for (size_t i = 0; i < unique_count; ++i) {
+        const INDEX *index = &unique[i]->index;
+        DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
+        if (state != WAIT_TIMEOUT || !index->watch_pending) {
+            hr = HRESULT_FROM_WIN32(state == WAIT_FAILED ? GetLastError() : ERROR_RETRY);
+            goto done;
+        }
+    }
+    if (cancelled && cancelled(context)) {
+        hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+        goto done;
+    }
+    hr = array ? S_OK : S_FALSE;
+    if (array) {
+        *items = array;
+        array = NULL;
+    }
+done:
+    if (array)
+        IShellItemArray_Release(array);
+    while (matches.count)
+        CoTaskMemFree(matches.ids[--matches.count]);
+    return hr;
 }
 
 DWORD index_console(const wchar_t *drive)
