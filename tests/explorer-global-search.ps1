@@ -4,13 +4,15 @@ param(
     [Parameter(Mandatory = $true)][string]$LabSearchDll,
     [switch]$Active,
     [switch]$SecondVolumeRoot,
-    [switch]$SecondVolumeBranches
+    [switch]$SecondVolumeBranches,
+    [switch]$MutationRounds
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
 $ErrorActionPreference='Stop'
 if ($SecondVolumeRoot -and !$Active) { throw 'Volume-root testing requires the active lab.' }
 if ($SecondVolumeBranches -and !$SecondVolumeRoot) { throw 'Branch testing requires a volume-root scope.' }
+if ($MutationRounds -and !$SecondVolumeRoot) { throw 'Mutation testing requires a volume-root scope.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -111,86 +113,151 @@ try {
         }
         [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
     }
-    $view.Navigate2('shell:MyComputerFolder')
-    $clock.Restart()
-    do {
-        if(!$view.Busy -and $view.Document.Folder.Self.Path -eq $computer){
-            $box=[Windows.Automation.AutomationElement]::FromHandle($window).FindFirst('Descendants',$condition)
+    $rounds = if ($MutationRounds) { 'Initial', 'RenamedOldName', 'DeletedOldName', 'RenamedNewName' } else { 'Initial' }
+    $counters = @{}
+    foreach ($phase in $rounds) {
+        $queryName = $name
+        $forbiddenPaths = @()
+        $expectedBranchHits = 2
+        if ($phase -ne 'Initial') {
+            $view.Stop()
+            [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
         }
-        if(!$box){Start-Sleep -Milliseconds 50}
-    } while(!$box -and $clock.ElapsedMilliseconds -lt 12000)
-    if(!$box){throw "This PC search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$computer'."}
-    $box.SetFocus()
-    $searchValue=$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
-    $query='System.FileName:="{0}"' -f $name
-    [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,77,'stdio.lab.index-observe-roots')
-    $proc.Refresh()
-    $cpuBefore=$proc.TotalProcessorTime.TotalMilliseconds
-    $clock.Restart()
-    $searchValue.SetValue($query)
-    $callTime=$clock.Elapsed.TotalMilliseconds
-    $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $foundAt=@{}
-    do {
-        try {
-            if(([string]$view.LocationName).Contains($name)){
-                foreach($item in $view.Document.Folder.Items()){
-                    $path = $item.Path
-                    if ($path -in $expectedPaths -and $found.Add($path)) {
-                        $foundAt[$path] = $clock.Elapsed.TotalMilliseconds
+        switch ($phase) {
+            'RenamedOldName' {
+                $renamedName = "$tag-renamed.txt"
+                $renamedLink = Join-Path $extraFolder $renamedName
+                [IO.File]::Move($extraFile, $renamedLink)
+                $expectedPaths = @($source, $other, $stockFile, $unsupportedFile)
+                $forbiddenPaths = @($extraFile, $renamedLink)
+                $expectedBranchHits = 1
+            }
+            'DeletedOldName' {
+                [IO.File]::Delete($other)
+                $expectedPaths = @($source, $stockFile, $unsupportedFile)
+                $forbiddenPaths = @($other, $extraFile, $renamedLink)
+                $expectedBranchHits = 1
+            }
+            'RenamedNewName' {
+                $queryName = $renamedName
+                $expectedPaths = @($renamedLink)
+                $forbiddenPaths = @($source, $other, $extraFile, $stockFile, $unsupportedFile)
+            }
+        }
+        $view.Navigate2('shell:MyComputerFolder')
+        $clock.Restart()
+        do {
+            if(!$view.Busy -and $view.Document.Folder.Self.Path -eq $computer){
+                $box=[Windows.Automation.AutomationElement]::FromHandle($window).FindFirst('Descendants',$condition)
+            }
+            if(!$box){Start-Sleep -Milliseconds 50}
+        } while(!$box -and $clock.ElapsedMilliseconds -lt 12000)
+        if(!$box){throw "This PC search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$computer'."}
+        $box.SetFocus()
+        $searchValue=$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+        $query='System.FileName:="{0}"' -f $queryName
+        [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,77,'stdio.lab.index-observe-roots')
+        $proc.Refresh()
+        $cpuBefore=$proc.TotalProcessorTime.TotalMilliseconds
+        $clock.Restart()
+        $searchValue.SetValue($query)
+        $callTime=$clock.Elapsed.TotalMilliseconds
+        $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $foundAt=@{}
+        do {
+            try {
+                if(([string]$view.LocationName).Contains($queryName)){
+                    foreach($item in $view.Document.Folder.Items()){
+                        $path = $item.Path
+                        if ($path -in $forbiddenPaths) { throw ("Stale result for {0}: {1}" -f $phase, $path) }
+                        if ($path -in $expectedPaths -and $found.Add($path)) {
+                            $foundAt[$path] = $clock.Elapsed.TotalMilliseconds
+                        }
                     }
                 }
+            } catch [Runtime.InteropServices.COMException] {}
+            if ($found.Count -lt $expectedPaths.Count) { Start-Sleep -Milliseconds 100 }
+        } while ($found.Count -lt $expectedPaths.Count -and $clock.ElapsedMilliseconds -lt 25000)
+        $mask=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,78,'stdio.lab.index-roots')
+        $crawled=@(0..25 | Where-Object {$mask -band (1 -shl $_)} | ForEach-Object {[string][char](65+$_)})
+        $elapsed=$clock.Elapsed.TotalMilliseconds
+        $proc.Refresh()
+        $cpu=$proc.TotalProcessorTime.TotalMilliseconds-$cpuBefore
+        $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
+        $totalHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,33,'stdio.lab.index-hits')
+        $secondHits=0
+        $secondAttempts=0
+        $secondSkipped=0
+        $branchHits=0
+        if($Active){
+            $secondHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+80),'stdio.lab.index-scope-hits')
+            $secondAttempts=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+81),'stdio.lab.index-scope-attempts')
+            $secondSkipped=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+82),'stdio.lab.index-scope-skipped')
+            $branchHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+84),'stdio.lab.index-branch-hits')
+        }
+        $stats = @{firstHits=$firstHits; totalHits=$totalHits; secondHits=$secondHits; secondAttempts=$secondAttempts;
+            secondSkipped=$secondSkipped; branchHits=$branchHits}
+        $firstHits -= [long]$counters.firstHits
+        $totalHits -= [long]$counters.totalHits
+        $secondHits -= [long]$counters.secondHits
+        $secondAttempts -= [long]$counters.secondAttempts
+        $secondSkipped -= [long]$counters.secondSkipped
+        $branchHits -= [long]$counters.branchHits
+        $counters = $stats
+        $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -ne 'Initial') { 0 } else { 1 }
+        $volumeFallback = $SecondVolumeRoot -and !$secondHits -and
+            $secondAttempts -eq $expectedRootAttempts -and $secondSkipped -gt 0
+        $needsFirstHit = $phase -ne 'RenamedNewName'
+        if ($found.Count -ne $expectedPaths.Count -or
+            ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
+            (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
+            ($SecondVolumeBranches -and (!$volumeFallback -or $branchHits -ne $expectedBranchHits))) {
+            throw "Unexpected search counts: results $($found.Count)/$($expectedPaths.Count), hits $firstHits/$secondHits, branch hits $branchHits, attempts $secondAttempts, skips $secondSkipped."
+        }
+        $fullRefreshes = $null
+        $refreshedDirectories = $null
+        if ($SecondVolumeBranches -and $MutationRounds) {
+            $clock.Restart()
+            do {
+                $fullRefreshes = [ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,85,$second,'stdio.lab.index-branch-stat')
+                $refreshedDirectories = [ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,86,$second,'stdio.lab.index-branch-stat')
+                $available = $fullRefreshes -lt 4294967294 -and $refreshedDirectories -lt 4294967294
+                if (!$available) { Start-Sleep -Milliseconds 20 }
+            } while (!$available -and $clock.ElapsedMilliseconds -lt 2000)
+            if (!$available -or $fullRefreshes -ne 1 -or
+                ($phase -eq 'RenamedOldName' -and $refreshedDirectories -lt 1) -or
+                ($phase -in 'DeletedOldName','RenamedNewName' -and $refreshedDirectories -lt 2)) {
+                throw ("Unexpected snapshot stats for {0}: full {1}, local {2}." -f $phase, $fullRefreshes, $refreshedDirectories)
             }
-        } catch [Runtime.InteropServices.COMException] {}
-        if ($found.Count -lt $expectedPaths.Count) { Start-Sleep -Milliseconds 100 }
-    } while ($found.Count -lt $expectedPaths.Count -and $clock.ElapsedMilliseconds -lt 25000)
-    $mask=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,78,'stdio.lab.index-roots')
-    $crawled=@(0..25 | Where-Object {$mask -band (1 -shl $_)} | ForEach-Object {[string][char](65+$_)})
-    $elapsed=$clock.Elapsed.TotalMilliseconds
-    $proc.Refresh()
-    $cpu=$proc.TotalProcessorTime.TotalMilliseconds-$cpuBefore
-    $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
-    $totalHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,33,'stdio.lab.index-hits')
-    $secondHits=0
-    $secondAttempts=0
-    $secondSkipped=0
-    $branchHits=0
-    if($Active){
-        $secondHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+80),'stdio.lab.index-scope-hits')
-        $secondAttempts=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+81),'stdio.lab.index-scope-attempts')
-        $secondSkipped=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+82),'stdio.lab.index-scope-skipped')
-        $branchHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+84),'stdio.lab.index-branch-hits')
+        }
+        [pscustomobject]@{
+            Phase=$phase
+            BranchFullRefreshes=$fullRefreshes
+            BranchRefreshedDirectories=$refreshedDirectories
+            CrawledDriveRoots=$crawled
+            FirstScopeHits=$firstHits
+            SecondScopeHits=$secondHits
+            SecondScopeAttempts=$secondAttempts
+            SecondScopeSkipped=$secondSkipped
+            BranchHits=$branchHits
+            UnsupportedResultMs=$(if ($unsupportedFile) { $foundAt[$unsupportedFile] })
+            StockResultMs=$foundAt[$stockFile]
+            ProcessCpuMs=$cpu
+            PeakWorkingSetBytes=$proc.PeakWorkingSet64
+            PrivateBytes=$proc.PrivateMemorySize64
+            FirstScopeMs=$foundAt[$source]
+            SecondScopeMs=$foundAt[$other]
+            ExplorerPID=$owner
+            Root=$computer
+            Query=$query
+            Scope=$view.LocationURL
+            CallMs=[Math]::Round($callTime,2)
+            ObservedMs=[Math]::Round($elapsed,2)
+            BusyAtExit=$view.Busy
+            FirstScope=$found.Contains($source)
+            SecondScope=$found.Contains($other)
+        } | ConvertTo-Json -Compress:$MutationRounds
     }
-    $volumeFallback = $SecondVolumeRoot -and !$secondHits -and $secondAttempts -eq 1 -and $secondSkipped -gt 0
-    if ($found.Count -ne $expectedPaths.Count -or ($Active -and (!$firstHits -or (!$secondHits -and !$volumeFallback))) -or
-        (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
-        ($SecondVolumeBranches -and (!$volumeFallback -or $branchHits -ne 2))) {
-        throw "Unexpected search counts: results $($found.Count)/$($expectedPaths.Count), hits $firstHits/$secondHits, branch hits $branchHits, attempts $secondAttempts, skips $secondSkipped."
-    }
-    [pscustomobject]@{
-        CrawledDriveRoots=$crawled
-        FirstScopeHits=$firstHits
-        SecondScopeHits=$secondHits
-        SecondScopeAttempts=$secondAttempts
-        SecondScopeSkipped=$secondSkipped
-        BranchHits=$branchHits
-        UnsupportedResultMs=$(if ($unsupportedFile) { $foundAt[$unsupportedFile] })
-        StockResultMs=$foundAt[$stockFile]
-        ProcessCpuMs=$cpu
-        PeakWorkingSetBytes=$proc.PeakWorkingSet64
-        PrivateBytes=$proc.PrivateMemorySize64
-        FirstScopeMs=$foundAt[$source]
-        SecondScopeMs=$foundAt[$other]
-        ExplorerPID=$owner
-        Root=$computer
-        Query=$query
-        Scope=$view.LocationURL
-        CallMs=[Math]::Round($callTime,2)
-        ObservedMs=[Math]::Round($elapsed,2)
-        BusyAtExit=$view.Busy
-        FirstScope=$found.Contains($source)
-        SecondScope=$found.Contains($other)
-    } | ConvertTo-Json
 } finally {
     $restoreError=$null
     try {
@@ -214,6 +281,7 @@ try {
     if($source){[IO.File]::Delete($source)}
     if($other){[IO.File]::Delete($other)}
     if ($extraFile) { [IO.File]::Delete($extraFile) }
+    if ($renamedLink) { [IO.File]::Delete($renamedLink) }
     if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
     if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
     if ($junctionTarget -and [IO.Directory]::Exists($junctionTarget)) { [IO.Directory]::Delete($junctionTarget) }
@@ -232,4 +300,3 @@ try {
     }
     if ($restoreError) { throw $restoreError }
 }
-

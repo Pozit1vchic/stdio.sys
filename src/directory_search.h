@@ -15,6 +15,14 @@ void directory_search_close(DIRECTORY_SEARCH *search);
 /* Reports whether the last refresh completed. This is not a freshness check. */
 BOOL directory_search_has_snapshot(const DIRECTORY_SEARCH *search);
 
+typedef struct {
+    ULONGLONG full_refreshes;
+    ULONGLONG refreshed_directories;
+} DIRECTORY_SEARCH_STATS;
+
+/* Read while holding the same caller synchronization as for a query. */
+void directory_search_get_stats(const DIRECTORY_SEARCH *search, DIRECTORY_SEARCH_STATS *stats);
+
 /* Accepts System.FileName:="name" for a recursive scope. The condition must
    retain the input term from the Shell parser for that same query. S_FALSE is an empty result.
    Candidate callers may pass a conjunction containing the exact leaf. They

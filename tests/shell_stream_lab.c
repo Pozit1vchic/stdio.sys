@@ -447,9 +447,10 @@ static SRWLOCK grep_lock = SRWLOCK_INIT;
 static SRWLOCK grep_query_lock = SRWLOCK_INIT;
 typedef struct {
     WCHAR path[MAX_PATH];
+    WCHAR volume_name[64];
     DIRECTORY_SEARCH *index;
     HRESULT unavailable;
-    LONG unavailable_generation;
+    LONG unavailable_generation, volume_generation;
     BOOL use_branches;
     volatile LONG hits, attempts, skipped, branch_hits;
 } GREP_SCOPE;
@@ -505,8 +506,53 @@ static GREP_SCOPE *find_or_add_grep_branch(PCWSTR path)
         grep_branch_count == ARRAYSIZE(grep_branches))
         return NULL;
     scope = &grep_branches[grep_branch_count++];
+    *scope = (GREP_SCOPE){0};
     memcpy(scope->path, path, (length + 1) * sizeof(*path));
     return scope;
+}
+
+static BOOL refresh_grep_volume(GREP_SCOPE *scope, LONG generation)
+{
+    if (scope->volume_generation != generation) {
+        WCHAR name[ARRAYSIZE(scope->volume_name)] = {0};
+        scope->volume_generation = generation;
+        if (!GetVolumeNameForVolumeMountPointW(scope->path, name, ARRAYSIZE(name)))
+            name[0] = 0;
+        if (wcscmp(scope->volume_name, name)) {
+            size_t retained = 0;
+            for (size_t i = 0; i < grep_branch_count; ++i) {
+                if (path_is_descendant(scope->path, grep_branches[i].path))
+                    directory_search_close(grep_branches[i].index);
+                else {
+                    if (retained != i)
+                        grep_branches[retained] = grep_branches[i];
+                    ++retained;
+                }
+            }
+            grep_branch_count = retained;
+            directory_search_close(scope->index);
+            scope->index = NULL;
+            scope->unavailable = S_OK;
+            wcscpy_s(scope->volume_name, ARRAYSIZE(scope->volume_name), name);
+        }
+    }
+    return scope->volume_name[0] != 0;
+}
+
+static UINT_PTR read_grep_branch_stat(ATOM atom, BOOL full)
+{
+    WCHAR path[MAX_PATH];
+    UINT_PTR result = MAXDWORD - 1;
+    if (!GlobalGetAtomNameW(atom, path, ARRAYSIZE(path)) || !TryAcquireSRWLockShared(&grep_lock))
+        return result;
+    GREP_SCOPE *scope = find_grep_scope(grep_branches, grep_branch_count, path);
+    if (scope && scope->index && !wcscmp(scope->path, path)) {
+        DIRECTORY_SEARCH_STATS stats;
+        directory_search_get_stats(scope->index, &stats);
+        result = (UINT_PTR)(full ? stats.full_refreshes : stats.refreshed_directories);
+    }
+    ReleaseSRWLockShared(&grep_lock);
+    return result;
 }
 
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
@@ -561,7 +607,12 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         GREP_SEARCH_STATE state = { .generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
         GREP_SCOPE *registered = scope;
-        if (FAILED(scope->unavailable) && scope->unavailable_generation == generation) {
+        if (scope->use_branches && !refresh_grep_volume(scope, generation))
+            goto release_folder;
+        /* In branch mode an unavailable root stays with Shell until the
+           mounted volume changes. A child can retry on a new query. */
+        if (FAILED(scope->unavailable) && (scope->unavailable_generation == generation ||
+            scope->use_branches)) {
             InterlockedIncrement(&scope->skipped);
             if (!scope->use_branches || !(scope = find_or_add_grep_branch(path)))
                 goto release_folder;
@@ -1627,6 +1678,10 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 SetPropW(message->hwnd, L"stdio.lab.index-branch-hits",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].branch_hits) + 1));
+            } else if (message->hwnd == search_window &&
+                       (LOWORD(message->lParam) == 85 || LOWORD(message->lParam) == 86)) {
+                UINT_PTR result = read_grep_branch_stat(HIWORD(message->lParam), LOWORD(message->lParam) == 85);
+                SetPropW(message->hwnd, L"stdio.lab.index-branch-stat", (HANDLE)(result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {

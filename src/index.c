@@ -1196,6 +1196,13 @@ BOOL directory_search_has_snapshot(const DIRECTORY_SEARCH *search)
     return search && search->ready;
 }
 
+void directory_search_get_stats(const DIRECTORY_SEARCH *search, DIRECTORY_SEARCH_STATS *stats)
+{
+    *stats = (DIRECTORY_SEARCH_STATS){
+        search->index.full_refreshes, search->index.refreshed_directories
+    };
+}
+
 static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
                                 wchar_t *buffer, PIDLIST_ABSOLUTE *id, PCWSTR *file_path,
                                 DWORD *file_attributes)
