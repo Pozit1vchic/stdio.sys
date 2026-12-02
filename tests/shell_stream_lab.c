@@ -445,10 +445,18 @@ static BYTE *grep_enum_call;
 static int32_t grep_enum_operand;
 static SRWLOCK grep_lock = SRWLOCK_INIT;
 static SRWLOCK grep_query_lock = SRWLOCK_INIT;
-static WCHAR grep_root[MAX_PATH], grep_query[EXACT_NAME_LIMIT + 32];
-static DIRECTORY_SEARCH *grep_index;
+typedef struct {
+    WCHAR path[MAX_PATH];
+    DIRECTORY_SEARCH *index;
+    volatile LONG hits;
+} GREP_SCOPE;
+
+static GREP_SCOPE grep_scopes[8];
+static size_t grep_scope_count;
+static WCHAR grep_query[EXACT_NAME_LIMIT + 32];
 static volatile LONG grep_enabled, grep_hits, grep_status;
 static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
+static volatile LONG grep_observe_roots, grep_observed_roots;
 static volatile LONG64 grep_lookup_us;
 static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
@@ -472,6 +480,16 @@ static BOOL grep_cancelled(void *context)
     return state->generation != ReadAcquire(&grep_generation) || !ReadAcquire(&grep_enabled);
 }
 
+static GREP_SCOPE *grep_scope_for(PCWSTR path)
+{
+    for (size_t i = 0; i < grep_scope_count; ++i) {
+        GREP_SCOPE *scope = &grep_scopes[i];
+        if (!wcscmp(path, scope->path) || path_is_descendant(scope->path, path))
+            return scope;
+    }
+    return NULL;
+}
+
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
 {
     BOOL measure = ReadAcquire(&search_measure_startup);
@@ -486,8 +504,28 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     PIDLIST_ABSOLUTE root = NULL;
     PWSTR path = NULL;
     IPersistFolder2 *persist = NULL;
+    GREP_SCOPE *scope;
     WCHAR text[ARRAYSIZE(grep_query)];
     LONG generation;
+    if (SUCCEEDED(hr) && ReadAcquire(&grep_observe_roots)) {
+        IPersistFolder2 *observer = NULL;
+        PIDLIST_ABSOLUTE folder_id = NULL;
+        PWSTR location = NULL;
+        if (SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&observer)) &&
+            SUCCEEDED(IPersistFolder2_GetCurFolder(observer, &folder_id)) && folder_id &&
+            SUCCEEDED(SHGetNameFromIDList(folder_id, SIGDN_FILESYSPATH, &location)) &&
+            wcslen(location) == 3 && location[1] == L':' && location[2] == L'\\') {
+            WCHAR letter = location[0];
+            if (letter >= L'a' && letter <= L'z')
+                letter -= L'a' - L'A';
+            if (letter >= L'A' && letter <= L'Z')
+                InterlockedOr(&grep_observed_roots, 1L << (letter - L'A'));
+        }
+        CoTaskMemFree(location);
+        CoTaskMemFree(folder_id);
+        if (observer)
+            IPersistFolder2_Release(observer);
+    }
     if (FAILED(hr) || !*stock || !condition || !ReadAcquire(&grep_enabled) ||
         !TryAcquireSRWLockExclusive(&grep_lock))
         return hr;
@@ -499,14 +537,14 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
         SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
         SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
-        (!wcscmp(path, grep_root) || path_is_descendant(grep_root, path))) {
+        (scope = grep_scope_for(path))) {
         LARGE_INTEGER start, end;
         GREP_SEARCH_STATE state = { .generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
         QueryPerformanceCounter(&start);
-        HRESULT result = grep_index ? S_OK : directory_search_open(grep_root, &grep_index);
+        HRESULT result = scope->index ? S_OK : directory_search_open(scope->path, &scope->index);
         if (SUCCEEDED(result))
-            result = directory_search_visit(grep_index, text, condition, grep_cancelled, &state,
+            result = directory_search_visit(scope->index, text, condition, grep_cancelled, &state,
                                             add_index_candidate, &matches);
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
@@ -527,6 +565,7 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
                         InterlockedExchange64(&search_enum_exit_tick, enum_exit.QuadPart);
                     }
                     InterlockedExchange64(&grep_candidates_ready, end.QuadPart);
+                    InterlockedIncrement(&scope->hits);
                     InterlockedIncrement(&grep_hits);
                 } else {
                     result = E_OUTOFMEMORY;
@@ -775,6 +814,7 @@ static DWORD remove_search_index(void)
     int32_t current, original_operand;
     DWORD result = ERROR_SUCCESS;
     InterlockedExchange(&grep_enabled, FALSE);
+    InterlockedExchange(&grep_observe_roots, FALSE);
     InterlockedIncrement(&grep_generation);
     if (memcmp(grep_enum_call, grep_enum_code, sizeof(grep_enum_code))) {
         memcpy(&current, grep_enum_call + 1, sizeof(current));
@@ -785,10 +825,43 @@ static DWORD remove_search_index(void)
     }
     if (!TryAcquireSRWLockExclusive(&grep_lock))
         return result ? result : ERROR_BUSY;
-    directory_search_close(grep_index);
-    grep_index = NULL;
+    for (size_t i = 0; i < grep_scope_count; ++i) {
+        directory_search_close(grep_scopes[i].index);
+        grep_scopes[i].index = NULL;
+    }
+    grep_scope_count = 0;
     ReleaseSRWLockExclusive(&grep_lock);
     return result;
+}
+
+static DWORD add_search_scope(ATOM atom)
+{
+    WCHAR path[MAX_PATH];
+    UINT length = GlobalGetAtomNameW(atom, path, ARRAYSIZE(path));
+    DWORD error = ERROR_SUCCESS;
+    if (length < 4 || path[1] != L':' || path[2] != L'\\' || path[length - 1] == L'\\')
+        return ERROR_INVALID_PARAMETER;
+    if (!TryAcquireSRWLockExclusive(&grep_lock))
+        return ERROR_BUSY;
+    if (ReadAcquire(&grep_enabled))
+        error = ERROR_BUSY;
+    else if (grep_scope_count == ARRAYSIZE(grep_scopes))
+        error = ERROR_NOT_SUPPORTED;
+    else if (grep_scope_for(path))
+        error = ERROR_ALREADY_EXISTS;
+    else {
+        for (size_t i = 0; i < grep_scope_count; ++i) {
+            if (path_is_descendant(path, grep_scopes[i].path)) {
+                error = ERROR_ALREADY_EXISTS;
+                break;
+            }
+        }
+        if (!error) {
+            memcpy(grep_scopes[grep_scope_count++].path, path, (length + 1) * sizeof(*path));
+        }
+    }
+    ReleaseSRWLockExclusive(&grep_lock);
+    return error;
 }
 
 static DWORD install_search_index(ATOM path)
@@ -808,7 +881,7 @@ static DWORD install_search_index(ATOM path)
     MEM_EXTENDED_PARAMETER parameter = {0};
     if (grep_enum_call)
         return ERROR_ALREADY_EXISTS;
-    if (!GlobalGetAtomNameW(path, grep_root, ARRAYSIZE(grep_root)))
+    if (!GlobalGetAtomNameW(path, grep_scopes[0].path, ARRAYSIZE(grep_scopes[0].path)))
         return ERROR_INVALID_PARAMETER;
     if (!QueryPerformanceFrequency(&grep_frequency))
         return ERROR_NOT_SUPPORTED;
@@ -844,6 +917,7 @@ static DWORD install_search_index(ATOM path)
     }
     stock_grep_enum = (GREP_ENUM_FOLDER)(stub + GREP_STOCK_STUB);
     grep_enum_call = call;
+    grep_scope_count = 1;
     grep_enum_operand = (int32_t)((intptr_t)stub - (intptr_t)next);
     error = write_grep_operand(grep_enum_operand);
     if (error)
@@ -1467,6 +1541,20 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 55) {
                 SetPropW(message->hwnd, L"stdio.lab.index-first-next-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
+            } else if (message->hwnd == search_window && grep_enum_call && message->lParam == 77) {
+                InterlockedExchange(&grep_observed_roots, 0);
+                InterlockedExchange(&grep_observe_roots, TRUE);
+                SetPropW(message->hwnd, L"stdio.lab.index-observe-roots", (HANDLE)(UINT_PTR)1);
+            } else if (message->hwnd == search_window && message->lParam == 78) {
+                SetPropW(message->hwnd, L"stdio.lab.index-roots",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_observed_roots) + 1));
+            } else if (message->hwnd == search_window && grep_enum_call && LOWORD(message->lParam) == 79) {
+                DWORD result = grep_scope_count ? add_search_scope(HIWORD(message->lParam)) : ERROR_INVALID_STATE;
+                SetPropW(message->hwnd, L"stdio.lab.index-add-scope", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 80 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                SetPropW(message->hwnd, L"stdio.lab.index-scope-hits",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].hits) + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {

@@ -1,0 +1,189 @@
+param(
+    [Parameter(Mandatory = $true)][string]$BuildDirectory,
+    [Parameter(Mandatory = $true)][string]$SecondDirectory,
+    [Parameter(Mandatory = $true)][string]$LabSearchDll,
+    [switch]$Active
+)
+
+# Run with Windows PowerShell -STA on an interactive desktop.
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
+$shell=New-Object -ComObject Shell.Application
+$computer=$shell.Namespace(17).Self.Path
+$tag='stdio-global-'+[guid]::NewGuid().ToString('N')
+$name=$tag+'.txt'
+$first=Join-Path (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath $tag
+$second=Join-Path (Resolve-Path -LiteralPath $SecondDirectory).ProviderPath $tag
+if ([IO.Path]::GetPathRoot($first) -eq [IO.Path]::GetPathRoot($second)) { throw 'Expected independent volumes.' }
+[void](New-Item -ItemType Directory -Path $first)
+try {
+    [void](New-Item -ItemType Directory -Path $second)
+    $secondCreated=$true
+    $stock=New-Item -ItemType Directory -Path (Join-Path $BuildDirectory "$tag-stock")
+    $stockFile=Join-Path $stock.FullName $name
+    [IO.File]::WriteAllText($stockFile,'unregistered scope')
+    $source=Join-Path $first $name
+    $other=Join-Path $second $name
+    [IO.File]::WriteAllText($source,'first scope')
+    [IO.File]::WriteAllText($other,'second scope')
+    $existing=@(Get-Process explorer | Select-Object -ExpandProperty Id)
+    Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$first`""
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach($candidate in $shell.Windows()){
+            try {
+                if ($candidate.Document.Folder.Self.Path -eq $first) {
+                    [uint32]$owner=0
+                    [void][ExplorerProcessProbe]::GetWindowThreadProcessId([IntPtr]$candidate.HWND,[ref]$owner)
+                    if($owner -and $owner -notin $existing){$view=$candidate; break}
+                }
+            } catch [Runtime.InteropServices.COMException] {}
+        }
+        if(!$view){Start-Sleep -Milliseconds 50}
+    } while(!$view -and $clock.ElapsedMilliseconds -lt 10000)
+    if(!$view){throw 'Isolated Explorer fixture did not open.'}
+    $window=[IntPtr]$view.HWND
+    $condition=New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'SearchEditBox')
+    $dll=Join-Path $first 'stdio_shell_lab.dll'
+    [IO.File]::Copy((Resolve-Path -LiteralPath $LabSearchDll).ProviderPath,$dll)
+    $proc=Get-Process -Id $owner
+    $shell32=$proc.Modules | Where-Object ModuleName -eq shell32.dll
+    $notify=[IntPtr]::Add($shell32.BaseAddress,0x2aba7c)
+    $timer=[IntPtr]::Add($shell32.BaseAddress,0x180eb4)
+    $oldNotify=[BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$notify,5))
+    $oldTimer=[BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$timer,7))
+    $ret=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,15,'stdio.lab.search-install')
+    if($ret){throw "Search installation refused: $ret"}
+    $timerInstalled=$true
+    $image=$proc.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
+    if(!$image){
+        $localBox=[Windows.Automation.AutomationElement]::FromHandle($window).FindFirst('Descendants',$condition)
+        $localBox.SetFocus()
+        $localBox.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue(('System.FileName:="{0}"' -f $name))
+        $clock.Restart()
+        do {
+            $proc.Refresh()
+            $image=$proc.Modules | Where-Object ModuleName -eq Windows.Storage.Search.dll
+            $primerComplete = $image -and !$view.Busy -and ([string]$view.LocationName).Contains($name)
+            if (!$primerComplete) { Start-Sleep -Milliseconds 50 }
+        } while (!$primerComplete -and $clock.ElapsedMilliseconds -lt 10000)
+        if (!$primerComplete) { throw 'The local primer did not complete.' }
+    }
+    if(!$image){throw 'Search DLL did not load for the local primer.'}
+    $call=[IntPtr]::Add($image.BaseAddress,0x19e8f)
+    $oldCall=[BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$call,5))
+    $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,30,$first,'stdio.lab.index-install')
+    if($ret){throw "Index observer installation refused: $ret"}
+    $indexInstalled=$true
+    if($Active){
+        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$second,'stdio.lab.index-add-scope')
+        if($ret){throw "Second search scope refused: $ret"}
+        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$second,'stdio.lab.index-add-scope')
+        if($ret -ne 183){throw "Duplicate search scope was not refused: $ret"}
+        [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
+    }
+    $view.Navigate2('shell:MyComputerFolder')
+    $clock.Restart()
+    do {
+        if(!$view.Busy -and $view.Document.Folder.Self.Path -eq $computer){
+            $box=[Windows.Automation.AutomationElement]::FromHandle($window).FindFirst('Descendants',$condition)
+        }
+        if(!$box){Start-Sleep -Milliseconds 50}
+    } while(!$box -and $clock.ElapsedMilliseconds -lt 12000)
+    if(!$box){throw "This PC search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$computer'."}
+    $box.SetFocus()
+    $searchValue=$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
+    $query='System.FileName:="{0}"' -f $name
+    [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,77,'stdio.lab.index-observe-roots')
+    $proc.Refresh()
+    $cpuBefore=$proc.TotalProcessorTime.TotalMilliseconds
+    $clock.Restart()
+    $searchValue.SetValue($query)
+    $callTime=$clock.Elapsed.TotalMilliseconds
+    $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $foundAt=@{}
+    do {
+        try {
+            if(([string]$view.LocationName).Contains($name)){
+                foreach($item in $view.Document.Folder.Items()){
+                    $path = $item.Path
+                    if ($path -in $source,$other,$stockFile -and $found.Add($path)) {
+                        $foundAt[$path] = $clock.Elapsed.TotalMilliseconds
+                    }
+                }
+            }
+        } catch [Runtime.InteropServices.COMException] {}
+        if($found.Count -lt 3){Start-Sleep -Milliseconds 100}
+    } while($found.Count -lt 3 -and $clock.ElapsedMilliseconds -lt 25000)
+    $mask=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,78,'stdio.lab.index-roots')
+    $crawled=@(0..25 | Where-Object {$mask -band (1 -shl $_)} | ForEach-Object {[string][char](65+$_)})
+    $elapsed=$clock.Elapsed.TotalMilliseconds
+    $proc.Refresh()
+    $cpu=$proc.TotalProcessorTime.TotalMilliseconds-$cpuBefore
+    $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
+    $totalHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,33,'stdio.lab.index-hits')
+    $secondHits=0
+    if($Active){
+        $secondHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+80),'stdio.lab.index-scope-hits')
+    }
+    if ($found.Count -ne 3 -or ($Active -and (!$firstHits -or !$secondHits)) -or
+        (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits)) {
+        throw "Unexpected global search counts: results $($found.Count)/3, scope hits $firstHits/$secondHits, total hits $totalHits."
+    }
+    [pscustomobject]@{
+        CrawledDriveRoots=$crawled
+        FirstScopeHits=$firstHits
+        SecondScopeHits=$secondHits
+        StockResultMs=$foundAt[$stockFile]
+        ProcessCpuMs=$cpu
+        PeakWorkingSetBytes=$proc.PeakWorkingSet64
+        PrivateBytes=$proc.PrivateMemorySize64
+        FirstScopeMs=$foundAt[$source]
+        SecondScopeMs=$foundAt[$other]
+        ExplorerPID=$owner
+        Root=$computer
+        Query=$query
+        Scope=$view.LocationURL
+        CallMs=[Math]::Round($callTime,2)
+        ObservedMs=[Math]::Round($elapsed,2)
+        BusyAtExit=$view.Busy
+        FirstScope=$found.Contains($source)
+        SecondScope=$found.Contains($other)
+    } | ConvertTo-Json
+} finally {
+    $restoreError=$null
+    try {
+        if($indexInstalled){
+            $ret=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,34,'stdio.lab.index-remove')
+            if($ret -or [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$call,5)) -ne $oldCall){
+                throw "Could not restore the stock enumerator: $ret"
+            }
+        }
+    } catch { $restoreError = $_ }
+    try {
+        if ($timerInstalled) {
+            $ret=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,19,'stdio.lab.search-remove')
+            if($ret -or [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$notify,5)) -ne $oldNotify -or
+                [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner,$timer,7)) -ne $oldTimer){
+                throw "Could not restore stock search code: $ret"
+            }
+        }
+    } catch { $restoreError = $_ }
+    if($view){$view.Quit()}
+    if($source){[IO.File]::Delete($source)}
+    if($other){[IO.File]::Delete($other)}
+    if($dll){
+        try { [IO.File]::Delete($dll) }
+        catch [UnauthorizedAccessException] {}
+        catch [IO.IOException] {}
+    }
+    if(!$dll -or ![IO.File]::Exists($dll)){[IO.Directory]::Delete($first)}
+    if($secondCreated){[IO.Directory]::Delete($second)}
+    if($stock){
+        if($stockFile){[IO.File]::Delete($stockFile)}
+        [IO.Directory]::Delete($stock.FullName)
+    }
+    if ($restoreError) { throw $restoreError }
+}
+
