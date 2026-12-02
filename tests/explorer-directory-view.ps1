@@ -366,7 +366,12 @@ try {
     if ($CheckIndexDirectoryFallback) {
         $junction = Join-Path $target 'junction'
         New-Item -ItemType Junction -Path $junction -Target $control | Out-Null
-        $directoryCount++
+        $nested = Join-Path $target 'fallback-descendant'
+        [void][IO.Directory]::CreateDirectory($nested)
+        $nestedFiles = @((Join-Path $nested $originalName), (Join-Path $nested $unicodeName))
+        foreach ($path in $nestedFiles) { [IO.File]::WriteAllBytes($path, $data) }
+        $directoryCount += 2
+        $expectedCount = 2
     }
     if ($CheckIndexNested) {
         $nested = Join-Path $target 'nested'
@@ -467,6 +472,12 @@ try {
                 $indexCommand = if ($indexActive) { 31 } else { 32 }
                 [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $indexCommand, 'stdio.lab.index-mode')
                 $indexBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 33, 'stdio.lab.index-hits')
+                if ($CheckIndexDirectoryFallback) {
+                    $attemptsBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 81,
+                        'stdio.lab.index-scope-attempts')
+                    $skippedBefore = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 82,
+                        'stdio.lab.index-scope-skipped')
+                }
             }
             $command = if ($CompareFastClosure) {
                 if ($active) { 49 } else { 69 }
@@ -654,6 +665,20 @@ try {
                 ($expectIndex -and $CheckIndexNested -and $indexHits -ne 3) -or
                 ($indexActive -and $CheckIndexDirectoryFallback -and $indexStatus -ne 2147942450)) {
                 throw ('Unexpected stdio index hits ({0}); last lookup returned 0x{1:X8}.' -f $indexHits, $indexStatus)
+            }
+            if ($CheckIndexDirectoryFallback) {
+                $attempts = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 81,
+                    'stdio.lab.index-scope-attempts') - $attemptsBefore
+                $skipped = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 82,
+                    'stdio.lab.index-scope-skipped') - $skippedBefore
+                if (($indexActive -and ($attempts -ne 1 -or !$skipped)) -or
+                    (!$indexActive -and ($attempts -or $skipped))) {
+                    throw "Unexpected fallback attempts $attempts and skips $skipped."
+                }
+                $result | Add-Member -NotePropertyMembers @{
+                    IndexAttempts = $attempts
+                    IndexUnavailableSkips = $skipped
+                }
             }
             if ($CheckIndexCancellation) {
                 $cancelled = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 53,

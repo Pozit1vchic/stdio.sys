@@ -12,6 +12,9 @@ typedef HRESULT (*DIRECTORY_SEARCH_MATCH)(void *context, PCIDLIST_ABSOLUTE id, P
 HRESULT directory_search_open(PCWSTR path, DIRECTORY_SEARCH **search);
 void directory_search_close(DIRECTORY_SEARCH *search);
 
+/* Reports whether the last refresh completed. This is not a freshness check. */
+BOOL directory_search_has_snapshot(const DIRECTORY_SEARCH *search);
+
 /* Accepts System.FileName:="name" for a recursive scope. The condition must
    retain the input term from the Shell parser for that same query. S_FALSE is an empty result.
    Candidate callers may pass a conjunction containing the exact leaf. They

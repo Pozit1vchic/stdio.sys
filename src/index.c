@@ -1191,6 +1191,11 @@ void directory_search_close(DIRECTORY_SEARCH *search)
     }
 }
 
+BOOL directory_search_has_snapshot(const DIRECTORY_SEARCH *search)
+{
+    return search && search->ready;
+}
+
 static HRESULT verified_item_id(const INDEX *index, const INDEX_ENTRY *entry,
                                 wchar_t *buffer, PIDLIST_ABSOLUTE *id, PCWSTR *file_path,
                                 DWORD *file_attributes)
@@ -1235,11 +1240,12 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     if (index_cancelled(index))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     error = snapshot_refresh(index, !search->ready);
-    search->ready = !error;
-    if (error == ERROR_CANCELLED)
+    if (error || !index->watch_pending) {
+        search->ready = FALSE;
         clear_entries(index);
-    if (error || !index->watch_pending)
         return HRESULT_FROM_WIN32(error ? error : ERROR_RETRY);
+    }
+    search->ready = TRUE;
     build_exact_names(index, index->files, index->file_count);
     if (index_cancelled(index))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);

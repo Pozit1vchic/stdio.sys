@@ -149,7 +149,9 @@ static BOOL directory_search_test(PCWSTR root, PCWSTR original, PCWSTR second_pa
         FAILED(directory_search_open(root, &search)) ||
         query_shell_index_as(parser, search, exact, exact, cancel_search_on_probe, &cancel_at_snapshot,
                              &items) != HRESULT_FROM_WIN32(ERROR_CANCELLED) || items ||
+        directory_search_has_snapshot(search) ||
         query_shell_index(parser, search, exact, &items) != S_OK ||
+        !directory_search_has_snapshot(search) ||
         !shell_results_are(items, original, same_name) ||
         query_shell_index(parser, search, L"System.FileName:~\"тест\"", &items) != E_NOTIMPL ||
         query_shell_index(parser, search, L"System.FileName:=\"тест.txt\" AND System.Size:>1",

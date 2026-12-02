@@ -2,11 +2,13 @@ param(
     [Parameter(Mandatory = $true)][string]$BuildDirectory,
     [Parameter(Mandatory = $true)][string]$SecondDirectory,
     [Parameter(Mandatory = $true)][string]$LabSearchDll,
-    [switch]$Active
+    [switch]$Active,
+    [switch]$SecondVolumeRoot
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
 $ErrorActionPreference='Stop'
+if ($SecondVolumeRoot -and !$Active) { throw 'Volume-root testing requires the active lab.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -27,6 +29,12 @@ try {
     $other=Join-Path $second $name
     [IO.File]::WriteAllText($source,'first scope')
     [IO.File]::WriteAllText($other,'second scope')
+    if ($SecondVolumeRoot) {
+        $extraFolder = Join-Path $second 'nested'
+        [void][IO.Directory]::CreateDirectory($extraFolder)
+        $extraFile = Join-Path $extraFolder 'control.bin'
+        [IO.File]::WriteAllText($extraFile, 'ordinary descendant')
+    }
     $existing=@(Get-Process explorer | Select-Object -ExpandProperty Id)
     Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$first`""
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -77,9 +85,11 @@ try {
     if($ret){throw "Index observer installation refused: $ret"}
     $indexInstalled=$true
     if($Active){
-        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$second,'stdio.lab.index-add-scope')
+        $registered = $second
+        if ($SecondVolumeRoot) { $registered = [IO.Path]::GetPathRoot($second) }
+        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$registered,'stdio.lab.index-add-scope')
         if($ret){throw "Second search scope refused: $ret"}
-        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$second,'stdio.lab.index-add-scope')
+        $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$registered,'stdio.lab.index-add-scope')
         if($ret -ne 183){throw "Duplicate search scope was not refused: $ret"}
         [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
     }
@@ -124,17 +134,24 @@ try {
     $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
     $totalHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,33,'stdio.lab.index-hits')
     $secondHits=0
+    $secondAttempts=0
+    $secondSkipped=0
     if($Active){
         $secondHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+80),'stdio.lab.index-scope-hits')
+        $secondAttempts=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+81),'stdio.lab.index-scope-attempts')
+        $secondSkipped=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+82),'stdio.lab.index-scope-skipped')
     }
-    if ($found.Count -ne 3 -or ($Active -and (!$firstHits -or !$secondHits)) -or
+    $volumeFallback = $SecondVolumeRoot -and !$secondHits -and $secondAttempts -eq 1 -and $secondSkipped -gt 0
+    if ($found.Count -ne 3 -or ($Active -and (!$firstHits -or (!$secondHits -and !$volumeFallback))) -or
         (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits)) {
-        throw "Unexpected global search counts: results $($found.Count)/3, scope hits $firstHits/$secondHits, total hits $totalHits."
+        throw "Unexpected global search counts: results $($found.Count)/3, hits $firstHits/$secondHits, attempts $secondAttempts, skips $secondSkipped."
     }
     [pscustomobject]@{
         CrawledDriveRoots=$crawled
         FirstScopeHits=$firstHits
         SecondScopeHits=$secondHits
+        SecondScopeAttempts=$secondAttempts
+        SecondScopeSkipped=$secondSkipped
         StockResultMs=$foundAt[$stockFile]
         ProcessCpuMs=$cpu
         PeakWorkingSetBytes=$proc.PeakWorkingSet64
@@ -173,6 +190,8 @@ try {
     if($view){$view.Quit()}
     if($source){[IO.File]::Delete($source)}
     if($other){[IO.File]::Delete($other)}
+    if ($extraFile) { [IO.File]::Delete($extraFile) }
+    if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
     if($dll){
         try { [IO.File]::Delete($dll) }
         catch [UnauthorizedAccessException] {}

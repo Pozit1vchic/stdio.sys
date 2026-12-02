@@ -448,7 +448,9 @@ static SRWLOCK grep_query_lock = SRWLOCK_INIT;
 typedef struct {
     WCHAR path[MAX_PATH];
     DIRECTORY_SEARCH *index;
-    volatile LONG hits;
+    HRESULT unavailable;
+    LONG unavailable_generation;
+    volatile LONG hits, attempts, skipped;
 } GREP_SCOPE;
 
 static GREP_SCOPE grep_scopes[8];
@@ -541,11 +543,21 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         LARGE_INTEGER start, end;
         GREP_SEARCH_STATE state = { .generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
+        if (FAILED(scope->unavailable) && scope->unavailable_generation == generation) {
+            InterlockedIncrement(&scope->skipped);
+            goto release_folder;
+        }
+        InterlockedIncrement(&scope->attempts);
         QueryPerformanceCounter(&start);
         HRESULT result = scope->index ? S_OK : directory_search_open(scope->path, &scope->index);
         if (SUCCEEDED(result))
             result = directory_search_visit(scope->index, text, condition, grep_cancelled, &state,
                                             add_index_candidate, &matches);
+        if ((result == E_ACCESSDENIED || result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) &&
+            !directory_search_has_snapshot(scope->index)) {
+            scope->unavailable = result;
+            scope->unavailable_generation = generation;
+        }
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
         if (SUCCEEDED(result)) {
@@ -579,6 +591,7 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
                                                 grep_frequency.QuadPart);
         InterlockedExchange(&grep_status, result);
     }
+release_folder:
     if (persist)
         IPersistFolder2_Release(persist);
     CoTaskMemFree(path);
@@ -839,7 +852,8 @@ static DWORD add_search_scope(ATOM atom)
     WCHAR path[MAX_PATH];
     UINT length = GlobalGetAtomNameW(atom, path, ARRAYSIZE(path));
     DWORD error = ERROR_SUCCESS;
-    if (length < 4 || path[1] != L':' || path[2] != L'\\' || path[length - 1] == L'\\')
+    if (length < 3 || path[1] != L':' || path[2] != L'\\' ||
+        (length > 3 && path[length - 1] == L'\\'))
         return ERROR_INVALID_PARAMETER;
     if (!TryAcquireSRWLockExclusive(&grep_lock))
         return ERROR_BUSY;
@@ -1555,6 +1569,14 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 SetPropW(message->hwnd, L"stdio.lab.index-scope-hits",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].hits) + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 81 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                SetPropW(message->hwnd, L"stdio.lab.index-scope-attempts",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].attempts) + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 82 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                SetPropW(message->hwnd, L"stdio.lab.index-scope-skipped",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].skipped) + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {
