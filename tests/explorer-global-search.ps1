@@ -3,12 +3,14 @@ param(
     [Parameter(Mandatory = $true)][string]$SecondDirectory,
     [Parameter(Mandatory = $true)][string]$LabSearchDll,
     [switch]$Active,
-    [switch]$SecondVolumeRoot
+    [switch]$SecondVolumeRoot,
+    [switch]$SecondVolumeBranches
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
 $ErrorActionPreference='Stop'
 if ($SecondVolumeRoot -and !$Active) { throw 'Volume-root testing requires the active lab.' }
+if ($SecondVolumeBranches -and !$SecondVolumeRoot) { throw 'Branch testing requires a volume-root scope.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -32,9 +34,20 @@ try {
     if ($SecondVolumeRoot) {
         $extraFolder = Join-Path $second 'nested'
         [void][IO.Directory]::CreateDirectory($extraFolder)
-        $extraFile = Join-Path $extraFolder 'control.bin'
-        [IO.File]::WriteAllText($extraFile, 'ordinary descendant')
+        $extraFile = Join-Path $extraFolder $name
+        [void](New-Item -ItemType HardLink -Path $extraFile -Target $other)
+        $unsupported = Join-Path (Split-Path -Parent $second) "$tag-fallback"
+        [void](New-Item -ItemType Directory -Path $unsupported)
+        $unsupportedCreated = $true
+        $unsupportedFile = Join-Path $unsupported $name
+        [IO.File]::WriteAllText($unsupportedFile, 'file in a branch with a junction')
+        $junctionTarget = Join-Path $unsupported 'empty'
+        [void](New-Item -ItemType Directory -Path $junctionTarget)
+        $junction = Join-Path $unsupported 'junction'
+        [void](New-Item -ItemType Junction -Path $junction -Target $junctionTarget)
     }
+    $expectedPaths = @($source, $other, $stockFile)
+    if ($SecondVolumeRoot) { $expectedPaths += @($extraFile, $unsupportedFile) }
     $existing=@(Get-Process explorer | Select-Object -ExpandProperty Id)
     Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$first`""
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -91,6 +104,11 @@ try {
         if($ret){throw "Second search scope refused: $ret"}
         $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$registered,'stdio.lab.index-add-scope')
         if($ret -ne 183){throw "Duplicate search scope was not refused: $ret"}
+        if ($SecondVolumeBranches) {
+            $ret = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, (65536+83),
+                'stdio.lab.index-enable-branches')
+            if ($ret) { throw "Volume branch mode refused: $ret" }
+        }
         [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
     }
     $view.Navigate2('shell:MyComputerFolder')
@@ -118,14 +136,14 @@ try {
             if(([string]$view.LocationName).Contains($name)){
                 foreach($item in $view.Document.Folder.Items()){
                     $path = $item.Path
-                    if ($path -in $source,$other,$stockFile -and $found.Add($path)) {
+                    if ($path -in $expectedPaths -and $found.Add($path)) {
                         $foundAt[$path] = $clock.Elapsed.TotalMilliseconds
                     }
                 }
             }
         } catch [Runtime.InteropServices.COMException] {}
-        if($found.Count -lt 3){Start-Sleep -Milliseconds 100}
-    } while($found.Count -lt 3 -and $clock.ElapsedMilliseconds -lt 25000)
+        if ($found.Count -lt $expectedPaths.Count) { Start-Sleep -Milliseconds 100 }
+    } while ($found.Count -lt $expectedPaths.Count -and $clock.ElapsedMilliseconds -lt 25000)
     $mask=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,78,'stdio.lab.index-roots')
     $crawled=@(0..25 | Where-Object {$mask -band (1 -shl $_)} | ForEach-Object {[string][char](65+$_)})
     $elapsed=$clock.Elapsed.TotalMilliseconds
@@ -136,15 +154,18 @@ try {
     $secondHits=0
     $secondAttempts=0
     $secondSkipped=0
+    $branchHits=0
     if($Active){
         $secondHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+80),'stdio.lab.index-scope-hits')
         $secondAttempts=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+81),'stdio.lab.index-scope-attempts')
         $secondSkipped=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+82),'stdio.lab.index-scope-skipped')
+        $branchHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+84),'stdio.lab.index-branch-hits')
     }
     $volumeFallback = $SecondVolumeRoot -and !$secondHits -and $secondAttempts -eq 1 -and $secondSkipped -gt 0
-    if ($found.Count -ne 3 -or ($Active -and (!$firstHits -or (!$secondHits -and !$volumeFallback))) -or
-        (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits)) {
-        throw "Unexpected global search counts: results $($found.Count)/3, hits $firstHits/$secondHits, attempts $secondAttempts, skips $secondSkipped."
+    if ($found.Count -ne $expectedPaths.Count -or ($Active -and (!$firstHits -or (!$secondHits -and !$volumeFallback))) -or
+        (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
+        ($SecondVolumeBranches -and (!$volumeFallback -or $branchHits -ne 2))) {
+        throw "Unexpected search counts: results $($found.Count)/$($expectedPaths.Count), hits $firstHits/$secondHits, branch hits $branchHits, attempts $secondAttempts, skips $secondSkipped."
     }
     [pscustomobject]@{
         CrawledDriveRoots=$crawled
@@ -152,6 +173,8 @@ try {
         SecondScopeHits=$secondHits
         SecondScopeAttempts=$secondAttempts
         SecondScopeSkipped=$secondSkipped
+        BranchHits=$branchHits
+        UnsupportedResultMs=$(if ($unsupportedFile) { $foundAt[$unsupportedFile] })
         StockResultMs=$foundAt[$stockFile]
         ProcessCpuMs=$cpu
         PeakWorkingSetBytes=$proc.PeakWorkingSet64
@@ -192,6 +215,10 @@ try {
     if($other){[IO.File]::Delete($other)}
     if ($extraFile) { [IO.File]::Delete($extraFile) }
     if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
+    if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+    if ($junctionTarget -and [IO.Directory]::Exists($junctionTarget)) { [IO.Directory]::Delete($junctionTarget) }
+    if ($unsupportedFile) { [IO.File]::Delete($unsupportedFile) }
+    if ($unsupportedCreated) { [IO.Directory]::Delete($unsupported) }
     if($dll){
         try { [IO.File]::Delete($dll) }
         catch [UnauthorizedAccessException] {}

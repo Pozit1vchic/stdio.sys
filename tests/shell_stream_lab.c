@@ -450,11 +450,14 @@ typedef struct {
     DIRECTORY_SEARCH *index;
     HRESULT unavailable;
     LONG unavailable_generation;
-    volatile LONG hits, attempts, skipped;
+    BOOL use_branches;
+    volatile LONG hits, attempts, skipped, branch_hits;
 } GREP_SCOPE;
 
 static GREP_SCOPE grep_scopes[8];
 static size_t grep_scope_count;
+static GREP_SCOPE grep_branches[8];
+static size_t grep_branch_count;
 static WCHAR grep_query[EXACT_NAME_LIMIT + 32];
 static volatile LONG grep_enabled, grep_hits, grep_status;
 static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
@@ -482,14 +485,28 @@ static BOOL grep_cancelled(void *context)
     return state->generation != ReadAcquire(&grep_generation) || !ReadAcquire(&grep_enabled);
 }
 
-static GREP_SCOPE *grep_scope_for(PCWSTR path)
+static GREP_SCOPE *find_grep_scope(GREP_SCOPE *scopes, size_t count, PCWSTR path)
 {
-    for (size_t i = 0; i < grep_scope_count; ++i) {
-        GREP_SCOPE *scope = &grep_scopes[i];
+    for (size_t i = 0; i < count; ++i) {
+        GREP_SCOPE *scope = &scopes[i];
         if (!wcscmp(path, scope->path) || path_is_descendant(scope->path, path))
             return scope;
     }
     return NULL;
+}
+
+static GREP_SCOPE *find_or_add_grep_branch(PCWSTR path)
+{
+    GREP_SCOPE *scope = find_grep_scope(grep_branches, grep_branch_count, path);
+    if (scope)
+        return scope;
+    size_t length = wcslen(path);
+    if (length <= 3 || length >= MAX_PATH || wcschr(path + 3, L'\\') ||
+        grep_branch_count == ARRAYSIZE(grep_branches))
+        return NULL;
+    scope = &grep_branches[grep_branch_count++];
+    memcpy(scope->path, path, (length + 1) * sizeof(*path));
+    return scope;
 }
 
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
@@ -539,13 +556,17 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
         SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
         SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
-        (scope = grep_scope_for(path))) {
+        (scope = find_grep_scope(grep_scopes, grep_scope_count, path))) {
         LARGE_INTEGER start, end;
         GREP_SEARCH_STATE state = { .generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
+        GREP_SCOPE *registered = scope;
         if (FAILED(scope->unavailable) && scope->unavailable_generation == generation) {
             InterlockedIncrement(&scope->skipped);
-            goto release_folder;
+            if (!scope->use_branches || !(scope = find_or_add_grep_branch(path)))
+                goto release_folder;
+            if (FAILED(scope->unavailable) && scope->unavailable_generation == generation)
+                goto release_folder;
         }
         InterlockedIncrement(&scope->attempts);
         QueryPerformanceCounter(&start);
@@ -578,6 +599,8 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
                     }
                     InterlockedExchange64(&grep_candidates_ready, end.QuadPart);
                     InterlockedIncrement(&scope->hits);
+                    if (scope != registered)
+                        InterlockedIncrement(&registered->branch_hits);
                     InterlockedIncrement(&grep_hits);
                 } else {
                     result = E_OUTOFMEMORY;
@@ -843,6 +866,11 @@ static DWORD remove_search_index(void)
         grep_scopes[i].index = NULL;
     }
     grep_scope_count = 0;
+    for (size_t i = 0; i < grep_branch_count; ++i) {
+        directory_search_close(grep_branches[i].index);
+        grep_branches[i].index = NULL;
+    }
+    grep_branch_count = 0;
     ReleaseSRWLockExclusive(&grep_lock);
     return result;
 }
@@ -861,7 +889,7 @@ static DWORD add_search_scope(ATOM atom)
         error = ERROR_BUSY;
     else if (grep_scope_count == ARRAYSIZE(grep_scopes))
         error = ERROR_NOT_SUPPORTED;
-    else if (grep_scope_for(path))
+    else if (find_grep_scope(grep_scopes, grep_scope_count, path))
         error = ERROR_ALREADY_EXISTS;
     else {
         for (size_t i = 0; i < grep_scope_count; ++i) {
@@ -876,6 +904,20 @@ static DWORD add_search_scope(ATOM atom)
     }
     ReleaseSRWLockExclusive(&grep_lock);
     return error;
+}
+
+static DWORD enable_search_branches(size_t slot)
+{
+    DWORD result = ERROR_NOT_SUPPORTED;
+    if (!TryAcquireSRWLockExclusive(&grep_lock))
+        return ERROR_BUSY;
+    GREP_SCOPE *scope = &grep_scopes[slot];
+    if (wcslen(scope->path) == 3 && !ReadAcquire(&grep_enabled)) {
+        scope->use_branches = TRUE;
+        result = ERROR_SUCCESS;
+    }
+    ReleaseSRWLockExclusive(&grep_lock);
+    return result;
 }
 
 static DWORD install_search_index(ATOM path)
@@ -1577,6 +1619,14 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 SetPropW(message->hwnd, L"stdio.lab.index-scope-skipped",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].skipped) + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 83 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                DWORD result = enable_search_branches(HIWORD(message->lParam));
+                SetPropW(message->hwnd, L"stdio.lab.index-enable-branches", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 84 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                SetPropW(message->hwnd, L"stdio.lab.index-branch-hits",
+                         (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].branch_hits) + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {
