@@ -22,6 +22,7 @@ param(
     [switch]$MeasureIndexConsumption,
     [switch]$MeasureViewDelivery,
     [switch]$MeasureSearchStartup,
+    [switch]$MeasureTimerDelivery,
     [switch]$KeyboardSearchInput,
     [switch]$FocusSearchInput
 )
@@ -79,6 +80,9 @@ if ($MeasureViewDelivery -and (!$MeasureIndexConsumption -or $CheckIndexRename))
 }
 if ($MeasureSearchStartup -and (!$MeasureIndexConsumption -or !$CompareAdaptiveTimer)) {
     throw 'Search startup timing requires adaptive timing and index consumption measurement.'
+}
+if ($MeasureTimerDelivery -and !$MeasureSearchStartup) {
+    throw 'Timer delivery requires the search startup measurements.'
 }
 $prepareSearchFocus = $KeyboardSearchInput -or $FocusSearchInput
 if ($prepareSearchFocus -and (!$MeasureSearchStartup -or $CheckAdaptiveCompletion -or $CheckIndexRename)) {
@@ -528,7 +532,10 @@ try {
             $focusMs = $focus.Elapsed.TotalMilliseconds
         }
         if ($MeasureSearchStartup) {
-            [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 70, 'stdio.lab.search-startup-reset')
+            $resetCommand = if ($MeasureTimerDelivery) { 76 } else { 70 }
+            $reset = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, $resetCommand,
+                'stdio.lab.search-startup-reset')
+            if ($reset) { throw "Could not start the search startup measurement, Win32 error $reset." }
         }
         if ($prepareSearchFocus -and !$searchBox.Current.HasKeyboardFocus) {
             throw 'The search box lost keyboard focus.'
@@ -706,6 +713,17 @@ try {
                     throw "The search startup markers are missing or out of order in round $round."
                 }
                 $msPerTick = 1000 / [double][Diagnostics.Stopwatch]::Frequency
+                if ($MeasureTimerDelivery) {
+                    $retrieved = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 75,
+                        'stdio.lab.search-startup-tick')
+                    if ($retrieved -lt $timer -or $retrieved -gt $enumEnter) {
+                        throw "The search timer retrieval marker is missing or out of order in round $round."
+                    }
+                    $result | Add-Member -NotePropertyMembers @{
+                        SearchTimerToRetrievalMs = [Math]::Round(($retrieved - $timer) * $msPerTick, 2)
+                        SearchRetrievalToEnumMs = [Math]::Round(($enumEnter - $retrieved) * $msPerTick, 2)
+                    }
+                }
                 $result | Add-Member -NotePropertyMembers @{
                     SearchInputMethod = $(if ($KeyboardSearchInput) { 'Keyboard' } else { 'SetValue' })
                     SearchFocusMs = $(if ($prepareSearchFocus) { [Math]::Round($focusMs, 2) })

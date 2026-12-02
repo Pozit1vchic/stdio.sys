@@ -246,6 +246,11 @@ static volatile LONG grep_generation;
 static volatile LONG64 grep_first_next;
 static volatile LONG search_measure_startup;
 static volatile LONG64 search_notify_tick, search_timer_tick, search_enum_enter_tick, search_enum_exit_tick;
+/* These are only accessed on the isolated search window's thread. */
+static HHOOK search_timer_observer;
+static HWND search_timer_window;
+static UINT_PTR search_timer_id;
+static LONGLONG search_timer_retrieved_tick;
 
 typedef struct {
     IEnumIDList iface;
@@ -594,6 +599,22 @@ static HRESULT search_notify(void *view, PCWSTR text, PCWSTR stripped, DWORD fla
     return result;
 }
 
+static LRESULT CALLBACK observe_search_timer(int code, WPARAM action, LPARAM parameter)
+{
+    if (code == HC_ACTION && action == PM_REMOVE && search_timer_window) {
+        const MSG *message = (const MSG *)parameter;
+        if (message->message == WM_TIMER && message->hwnd == search_timer_window &&
+            message->wParam == search_timer_id && !message->lParam) {
+            LARGE_INTEGER now;
+            if (QueryPerformanceCounter(&now)) {
+                search_timer_retrieved_tick = now.QuadPart;
+                search_timer_window = NULL;
+            }
+        }
+    }
+    return CallNextHookEx(NULL, code, action, parameter);
+}
+
 static UINT_PTR WINAPI search_timer(HWND window, UINT_PTR id, UINT delay, TIMERPROC callback)
 {
     UINT accelerated = 0;
@@ -603,12 +624,18 @@ static UINT_PTR WINAPI search_timer(HWND window, UINT_PTR id, UINT delay, TIMERP
     if (accelerated && timer) {
         if (ReadAcquire(&search_measure_startup)) {
             LARGE_INTEGER now;
-            if (QueryPerformanceCounter(&now))
-                InterlockedCompareExchange64(&search_timer_tick, now.QuadPart, 0);
+            if (QueryPerformanceCounter(&now) &&
+                !InterlockedCompareExchange64(&search_timer_tick, now.QuadPart, 0) && search_timer_observer) {
+                search_timer_window = window;
+                search_timer_id = id;
+            }
         }
         InterlockedExchange(&search_timer_last, (LONG)accelerated);
         InterlockedIncrement(&search_timer_hits);
     }
+    if (!accelerated && timer && ReadAcquire(&search_measure_startup) && GetCurrentThreadId() == search_thread &&
+        window == search_timer_window && id == search_timer_id)
+        search_timer_window = NULL;
     return timer;
 }
 
@@ -705,12 +732,20 @@ static DWORD remove_search_timer(void)
 {
     BYTE *notify = search_shell + SEARCH_NOTIFY_CALL, *timer = search_shell + SEARCH_TIMER_CALL;
     int32_t current_notify, current_timer, original_notify, original_timer;
+    DWORD observer_error = ERROR_SUCCESS, restore_error;
     InterlockedExchange(&search_timer_delay, 0);
     InterlockedExchange(&search_measure_startup, FALSE);
     InterlockedExchange(&search_adaptive, FALSE);
+    search_timer_window = NULL;
+    if (search_timer_observer) {
+        if (UnhookWindowsHookEx(search_timer_observer))
+            search_timer_observer = NULL;
+        else
+            observer_error = GetLastError();
+    }
     if (!memcmp(notify, search_notify_code, sizeof(search_notify_code)) &&
         !memcmp(timer, search_timer_code, sizeof(search_timer_code)))
-        return ERROR_SUCCESS;
+        return observer_error;
     memcpy(&current_notify, notify + 1, sizeof(current_notify));
     memcpy(&current_timer, timer + 3, sizeof(current_timer));
     if (notify[0] != search_notify_code[0] || memcmp(timer, search_timer_code, 3) ||
@@ -719,7 +754,8 @@ static DWORD remove_search_timer(void)
     memcpy(&original_notify, search_notify_code + 1, sizeof(original_notify));
     memcpy(&original_timer, search_timer_code + 3, sizeof(original_timer));
     /* Keep the pinned stub valid for any call already in progress. */
-    return write_search_operands(notify, timer, original_notify, original_timer);
+    restore_error = write_search_operands(notify, timer, original_notify, original_timer);
+    return restore_error ? restore_error : observer_error;
 }
 
 static DWORD write_grep_operand(int32_t value)
@@ -1431,19 +1467,30 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->hwnd == search_window && message->lParam == 55) {
                 SetPropW(message->hwnd, L"stdio.lab.index-first-next-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
-            } else if (message->hwnd == search_window && message->lParam == 70) {
+            } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
+                DWORD result = ERROR_SUCCESS;
+                if (message->lParam == 76 && !search_timer_observer) {
+                    search_timer_observer = SetWindowsHookExW(WH_GETMESSAGE, observe_search_timer, NULL, search_thread);
+                    if (!search_timer_observer)
+                        result = GetLastError();
+                }
+                search_timer_window = NULL;
+                search_timer_retrieved_tick = 0;
                 InterlockedExchange64(&search_notify_tick, 0);
                 InterlockedExchange64(&search_timer_tick, 0);
                 InterlockedExchange64(&search_enum_enter_tick, 0);
                 InterlockedExchange64(&search_enum_exit_tick, 0);
                 InterlockedExchange(&search_measure_startup, TRUE);
-                SetPropW(message->hwnd, L"stdio.lab.search-startup-reset", (HANDLE)(UINT_PTR)1);
+                SetPropW(message->hwnd, L"stdio.lab.search-startup-reset", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window && message->lParam >= 71 && message->lParam <= 74) {
                 static volatile LONG64 *const ticks[] = {
                     &search_notify_tick, &search_timer_tick, &search_enum_enter_tick, &search_enum_exit_tick
                 };
                 SetPropW(message->hwnd, L"stdio.lab.search-startup-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(ticks[message->lParam - 71]) + 1));
+            } else if (message->hwnd == search_window && message->lParam == 75) {
+                SetPropW(message->hwnd, L"stdio.lab.search-startup-tick",
+                         (HANDLE)((UINT_PTR)search_timer_retrieved_tick + 1));
             } else if (message->hwnd == copy_window && message->lParam == 37) {
                 DWORD result = ERROR_BUSY;
                 if (!ReadAcquire(&copy_active)) {
