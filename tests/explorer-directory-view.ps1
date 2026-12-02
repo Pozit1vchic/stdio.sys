@@ -540,7 +540,9 @@ try {
         if ($prepareSearchFocus -and !$searchBox.Current.HasKeyboardFocus) {
             throw 'The search box lost keyboard focus.'
         }
+        if ($MeasureSearchStartup) { $utcBefore = [Diagnostics.Stopwatch]::GetTimestamp() }
         $navigationStart = [DateTime]::UtcNow
+        if ($MeasureSearchStartup) { $utcAfter = [Diagnostics.Stopwatch]::GetTimestamp() }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $inputTick = [Diagnostics.Stopwatch]::GetTimestamp()
         if ($KeyboardSearchInput) {
@@ -720,11 +722,22 @@ try {
                         throw "The search timer retrieval marker is missing or out of order in round $round."
                     }
                     $result | Add-Member -NotePropertyMembers @{
+                        SearchTimerRetrievedQpc = $retrieved
                         SearchTimerToRetrievalMs = [Math]::Round(($retrieved - $timer) * $msPerTick, 2)
                         SearchRetrievalToEnumMs = [Math]::Round(($enumEnter - $retrieved) * $msPerTick, 2)
                     }
                 }
                 $result | Add-Member -NotePropertyMembers @{
+                    SearchQpcFrequency = [Diagnostics.Stopwatch]::Frequency
+                    SearchUtcAnchorQpc = $utcBefore + [long][Math]::Floor(($utcAfter - $utcBefore) / 2)
+                    SearchUtcAnchorSpanTicks = $utcAfter - $utcBefore
+                    SearchInputQpc = $inputTick
+                    SearchNotifyQpc = $notify
+                    SearchTimerArmedQpc = $timer
+                    SearchEnumEnterQpc = $enumEnter
+                    SearchEnumExitQpc = $enumExit
+                    SearchCandidatesReadyQpc = $ready
+                    SearchFirstNextQpc = $next
                     SearchInputMethod = $(if ($KeyboardSearchInput) { 'Keyboard' } else { 'SetValue' })
                     SearchFocusMs = $(if ($prepareSearchFocus) { [Math]::Round($focusMs, 2) })
                     SearchPrimerUsed = $primerUsed
