@@ -675,6 +675,12 @@ try {
                     (!$indexActive -and ($attempts -or $skipped))) {
                     throw "Unexpected fallback attempts $attempts and skips $skipped."
                 }
+                $retained = Wait-TestValue {
+                    $value = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 91,
+                        'stdio.lab.index-scope-retained')
+                    if ($value -le 1) { 1 + $value }
+                } 'Could not inspect the fallback scope.'
+                if ($retained -ne 1) { throw 'The fallback scope retained its directory watch.' }
                 $result | Add-Member -NotePropertyMembers @{
                     IndexAttempts = $attempts
                     IndexUnavailableSkips = $skipped

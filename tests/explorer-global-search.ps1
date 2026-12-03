@@ -9,7 +9,9 @@ param(
     [switch]$ReplaceBranch,
     [switch]$ExpectReplacementFallback,
     [switch]$ReconnectVolume,
-    [switch]$VolumeEvents
+    [switch]$VolumeEvents,
+    [switch]$PhysicalReconnect,
+    [switch]$CheckFallbackRelease
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
@@ -23,6 +25,18 @@ if ($ReconnectVolume -and (!$SecondVolumeBranches -or $MutationRounds)) { throw 
 if ($VolumeEvents -and (!$SecondVolumeBranches -or !$MutationRounds -or $ReplaceBranch)) {
     throw 'Device events require branch mutation rounds without branch replacement.'
 }
+if ($PhysicalReconnect -and !$ReconnectVolume) { throw 'Physical reconnect requires the reconnect series.' }
+if ($CheckFallbackRelease -and !$SecondVolumeBranches) { throw 'Fallback release requires branch mode.' }
+
+function Wait-UsbPresence([string]$root, [bool]$present) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $ready = ([IO.DriveInfo]::new($root)).IsReady
+        if ($ready -eq $present) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($clock.Elapsed.TotalSeconds -lt 90)
+    throw "USB readiness did not reach $present within 90 seconds."
+}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -32,6 +46,16 @@ $name=$tag+'.txt'
 $first=Join-Path (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath $tag
 $second=Join-Path (Resolve-Path -LiteralPath $SecondDirectory).ProviderPath $tag
 if ([IO.Path]::GetPathRoot($first) -eq [IO.Path]::GetPathRoot($second)) { throw 'Expected independent volumes.' }
+if ($PhysicalReconnect) {
+    $usbRoot = [IO.Path]::GetPathRoot($second)
+    $usbLetter = $usbRoot[0]
+    $disk = Get-Partition -DriveLetter $usbLetter | Get-Disk
+    $volume = Get-Volume -DriveLetter $usbLetter
+    if ($disk.BusType -ne 'USB' -or $volume.FileSystem -ne 'NTFS' -or !$volume.UniqueId) {
+        throw 'Physical reconnect requires an identified NTFS USB volume.'
+    }
+    $usbId = $volume.UniqueId
+}
 [void](New-Item -ItemType Directory -Path $first)
 try {
     [void](New-Item -ItemType Directory -Path $second)
@@ -174,16 +198,35 @@ try {
                 $expectedBranchHits = if ($ExpectReplacementFallback) { 0 } else { 1 }
             }
             'VolumeAbsent' {
-                $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+87),'stdio.lab.index-simulate-volume')
-                if ($ret) { throw "Could not simulate an unavailable mount: $ret" }
+                if ($PhysicalReconnect) {
+                    Write-Host "Safely eject $usbRoot from the Windows notification area, unplug it, and wait for the next prompt."
+                    Wait-UsbPresence $usbRoot $false
+                } else {
+                    $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+87),'stdio.lab.index-simulate-volume')
+                    if ($ret) { throw "Could not simulate an unavailable mount: $ret" }
+                }
                 $location = $expectedFolder = $first
                 $expectedPaths = @($source)
                 $forbiddenPaths = @($other, $extraFile)
                 $expectedBranchHits = 0
             }
             'VolumeReturned' {
-                $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+88),'stdio.lab.index-simulate-volume')
-                if ($ret) { throw "Could not restore mount observations: $ret" }
+                if ($PhysicalReconnect) {
+                    Write-Host "Reconnect the same USB device. It must return as $usbRoot."
+                    Wait-UsbPresence $usbRoot $true
+                    if ((Get-Volume -DriveLetter $usbLetter).UniqueId -ne $usbId) {
+                        throw 'Another device mounted at the original drive letter.'
+                    }
+                    $oldLink = $extraFile
+                    $newFolder = Join-Path $second 'nested-after-reconnect'
+                    [IO.Directory]::Move($extraFolder, $newFolder)
+                    $extraFolder = $newFolder
+                    $extraFile = Join-Path $extraFolder $name
+                    $forbiddenPaths = @($oldLink)
+                } else {
+                    $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+88),'stdio.lab.index-simulate-volume')
+                    if ($ret) { throw "Could not restore mount observations: $ret" }
+                }
                 $expectedPaths = @($source, $other, $stockFile, $extraFile, $unsupportedFile)
             }
             { $_ -in 'NetworkDeviceEvent','VolumeDeviceEvents' } {
@@ -288,6 +331,15 @@ try {
         }
         $fullRefreshes = $null
         $refreshedDirectories = $null
+        $retainedRoot = $null
+        if ($CheckFallbackRelease) {
+            $clock.Restart()
+            do {
+                $retainedRoot = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+91),'stdio.lab.index-scope-retained')
+                if ($retainedRoot -gt 1) { Start-Sleep -Milliseconds 20 }
+            } until ($retainedRoot -le 1 -or $clock.ElapsedMilliseconds -ge 2000)
+            if ($retainedRoot -ne 0) { throw "The fallback volume root retained its directory watch in $phase." }
+        }
         if ($SecondVolumeBranches -and ($MutationRounds -or $ReconnectVolume)) {
             $clock.Restart()
             do {
@@ -313,6 +365,7 @@ try {
             Phase=$phase
             BranchFullRefreshes=$fullRefreshes
             BranchRefreshedDirectories=$refreshedDirectories
+            FallbackRootRetained=$retainedRoot
             CrawledDriveRoots=$crawled
             FirstScopeHits=$firstHits
             SecondScopeHits=$secondHits
@@ -359,23 +412,27 @@ try {
     } catch { $restoreError = $_ }
     if($view){$view.Quit()}
     if($source){[IO.File]::Delete($source)}
-    if($other){[IO.File]::Delete($other)}
-    if ($extraFile -and [IO.File]::Exists($extraFile)) { [IO.File]::Delete($extraFile) }
-    if ($renamedLink) { [IO.File]::Delete($renamedLink) }
-    if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
-    if ($retired -and [IO.Directory]::Exists($retired)) { [IO.Directory]::Delete($retired) }
-    if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
-    if ($junctionTarget -and [IO.Directory]::Exists($junctionTarget)) { [IO.Directory]::Delete($junctionTarget) }
-    if ($unsupportedFile) { [IO.File]::Delete($unsupportedFile) }
-    if ($unsupportedCreated) { [IO.Directory]::Delete($unsupported) }
+    if (!$PhysicalReconnect -or (Get-Volume -DriveLetter $usbLetter -ErrorAction SilentlyContinue).UniqueId -eq $usbId) {
+        if($other){[IO.File]::Delete($other)}
+        if ($extraFile -and [IO.File]::Exists($extraFile)) { [IO.File]::Delete($extraFile) }
+        if ($renamedLink) { [IO.File]::Delete($renamedLink) }
+        if ($extraFolder) { [IO.Directory]::Delete($extraFolder) }
+        if ($retired -and [IO.Directory]::Exists($retired)) { [IO.Directory]::Delete($retired) }
+        if ($junction -and [IO.Directory]::Exists($junction)) { [IO.Directory]::Delete($junction) }
+        if ($junctionTarget -and [IO.Directory]::Exists($junctionTarget)) { [IO.Directory]::Delete($junctionTarget) }
+        if ($unsupportedFile) { [IO.File]::Delete($unsupportedFile) }
+        if ($unsupportedCreated) { [IO.Directory]::Delete($unsupported) }
+        if ($replacement) { [IO.File]::Delete($replacement) }
+        if($secondCreated){[IO.Directory]::Delete($second)}
+    } elseif ($secondCreated) {
+        Write-Warning "Reconnect the original drive to remove only these fixtures: $second and $unsupported"
+    }
     if($dll){
         try { [IO.File]::Delete($dll) }
         catch [UnauthorizedAccessException] {}
         catch [IO.IOException] {}
     }
     if(!$dll -or ![IO.File]::Exists($dll)){[IO.Directory]::Delete($first)}
-    if ($replacement) { [IO.File]::Delete($replacement) }
-    if($secondCreated){[IO.Directory]::Delete($second)}
     if($stock){
         if($stockFile){[IO.File]::Delete($stockFile)}
         [IO.Directory]::Delete($stock.FullName)

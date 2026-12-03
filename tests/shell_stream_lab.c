@@ -693,10 +693,15 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         if (SUCCEEDED(result))
             result = directory_search_visit(scope->index, text, condition, grep_cancelled, &state,
                                             add_index_candidate, &matches);
-        if ((result == E_ACCESSDENIED || result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) &&
+        /* A pending eject still needs its PnP registration to observe cancellation. */
+        if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_NOT_READY) &&
             !directory_search_has_snapshot(scope->index)) {
-            scope->unavailable = result;
-            scope->unavailable_generation = generation;
+            directory_search_close(scope->index);
+            scope->index = NULL;
+            if (result == E_ACCESSDENIED || result == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)) {
+                scope->unavailable = result;
+                scope->unavailable_generation = generation;
+            }
         }
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
@@ -1798,6 +1803,14 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 DWORD result = simulate_grep_volume_events(HIWORD(message->lParam), LOWORD(message->lParam) == 90);
                 SetPropW(message->hwnd, L"stdio.lab.index-volume-events", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 91 &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                UINT_PTR result = MAXDWORD - 1;
+                if (TryAcquireSRWLockShared(&grep_lock)) {
+                    result = grep_scopes[HIWORD(message->lParam)].index != NULL;
+                    ReleaseSRWLockShared(&grep_lock);
+                }
+                SetPropW(message->hwnd, L"stdio.lab.index-scope-retained", (HANDLE)(result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {
