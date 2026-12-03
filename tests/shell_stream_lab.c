@@ -392,7 +392,7 @@ static HRESULT WINAPI indexed_clone(IEnumIDList *enumerator, IEnumIDList **out)
 static BOOL path_is_descendant(PCWSTR parent, PCWSTR path)
 {
     size_t length = wcslen(parent);
-    return wcslen(path) > length && !wmemcmp(parent, path, length) &&
+    return length && wcslen(path) > length && !wmemcmp(parent, path, length) &&
            (parent[length - 1] == L'\\' || path[length] == L'\\');
 }
 
@@ -464,8 +464,9 @@ typedef struct {
     WCHAR volume_name[64];
     DIRECTORY_SEARCH *index;
     HRESULT unavailable;
-    LONG unavailable_generation, volume_version;
-    BOOL use_branches, simulate_unmounted;
+    LONG unavailable_generation, volume_version, branch_generation;
+    size_t new_branches;
+    BOOL use_branches, use_deep_branches, simulate_unmounted;
     volatile LONG hits, attempts, skipped, branch_hits;
 } GREP_SCOPE;
 
@@ -515,25 +516,73 @@ static GREP_SCOPE *find_grep_scope(GREP_SCOPE *scopes, size_t count, PCWSTR path
 {
     for (size_t i = 0; i < count; ++i) {
         GREP_SCOPE *scope = &scopes[i];
-        if (!wcscmp(path, scope->path) || path_is_descendant(scope->path, path))
+        if (scope->path[0] && (!wcscmp(path, scope->path) || path_is_descendant(scope->path, path)))
             return scope;
     }
     return NULL;
 }
 
-static GREP_SCOPE *find_or_add_grep_branch(PCWSTR path)
+static GREP_SCOPE *find_or_add_grep_branch(GREP_SCOPE *volume, PCWSTR path, LONG generation)
 {
-    GREP_SCOPE *scope = find_grep_scope(grep_branches, grep_branch_count, path);
-    if (scope)
-        return scope;
-    size_t length = wcslen(path);
-    if (length <= 3 || length >= MAX_PATH || wcschr(path + 3, L'\\') ||
-        grep_branch_count == ARRAYSIZE(grep_branches))
+    GREP_SCOPE *scope = NULL, *available = NULL;
+    size_t nearest = 0, length = wcslen(path);
+    if (!path_is_descendant(volume->path, path) || length >= MAX_PATH)
         return NULL;
-    scope = &grep_branches[grep_branch_count++];
+    for (size_t i = 0; i < grep_branch_count; ++i) {
+        GREP_SCOPE *branch = &grep_branches[i];
+        if (!branch->path[0]) {
+            available = branch;
+            continue;
+        }
+        if (!wcscmp(branch->path, path))
+            return branch;
+        if (path_is_descendant(branch->path, path)) {
+            size_t depth = wcslen(branch->path);
+            if (depth > nearest) {
+                nearest = depth;
+                scope = branch;
+            }
+        }
+    }
+    if (scope && (!volume->use_deep_branches || SUCCEEDED(scope->unavailable) || scope->index))
+        return scope;
+    if (!volume->use_deep_branches && wcschr(path + 3, L'\\'))
+        return NULL;
+    if (volume->branch_generation != generation) {
+        volume->branch_generation = generation;
+        volume->new_branches = 0;
+    }
+    if (volume->new_branches >= ARRAYSIZE(grep_branches))
+        return NULL;
+    if (!available && grep_branch_count < ARRAYSIZE(grep_branches))
+        available = &grep_branches[grep_branch_count++];
+    if (!available && volume->use_deep_branches) {
+        for (size_t i = 0; i < grep_branch_count; ++i) {
+            GREP_SCOPE *branch = &grep_branches[i];
+            if (!branch->index && !path_is_descendant(branch->path, path)) {
+                available = branch;
+                break;
+            }
+        }
+    }
+    if (!available)
+        return NULL;
+    ++volume->new_branches;
+    scope = available;
     *scope = (GREP_SCOPE){0};
     memcpy(scope->path, path, (length + 1) * sizeof(*path));
     return scope;
+}
+
+static void release_covered_grep_branches(const GREP_SCOPE *scope)
+{
+    for (size_t i = 0; i < grep_branch_count; ++i) {
+        GREP_SCOPE *branch = &grep_branches[i];
+        if (path_is_descendant(scope->path, branch->path)) {
+            directory_search_close(branch->index);
+            *branch = (GREP_SCOPE){0};
+        }
+    }
 }
 
 static int drive_letter_index(WCHAR letter)
@@ -585,7 +634,7 @@ static void refresh_grep_volumes(LONG generation)
             continue;
         LONG version = ReadAcquire(&grep_volume_versions[drive_letter_index(scope->path[0])]);
         if (scope->simulate_unmounted ||
-            !GetVolumeNameForVolumeMountPointW(scope->path, name, ARRAYSIZE(name)))
+            !GetVolumeNameForVolumeMountPointW((WCHAR[]){scope->path[0], L':', L'\\', 0}, name, ARRAYSIZE(name)))
             name[0] = 0;
         if (scope->volume_version != version || wcscmp(scope->volume_name, name)) {
             size_t retained = 0;
@@ -608,18 +657,22 @@ static void refresh_grep_volumes(LONG generation)
     }
 }
 
-static UINT_PTR read_grep_branch_stat(ATOM atom, BOOL full)
+static UINT_PTR read_grep_branch_stat(ATOM atom, WORD command)
 {
     WCHAR path[MAX_PATH];
     UINT_PTR result = MAXDWORD - 1;
     if (!GlobalGetAtomNameW(atom, path, ARRAYSIZE(path)) || !TryAcquireSRWLockShared(&grep_lock))
         return result;
     result = MAXDWORD - 2;
-    GREP_SCOPE *scope = find_grep_scope(grep_branches, grep_branch_count, path);
-    if (scope && scope->index && !wcscmp(scope->path, path)) {
+    for (size_t i = 0; i < grep_branch_count; ++i) {
+        GREP_SCOPE *scope = &grep_branches[i];
+        if (!scope->index || wcscmp(scope->path, path))
+            continue;
         DIRECTORY_SEARCH_STATS stats;
         directory_search_get_stats(scope->index, &stats);
-        result = (UINT_PTR)(full ? stats.full_refreshes : stats.refreshed_directories);
+        result = command == 97 ? (UINT_PTR)scope->hits :
+                 (UINT_PTR)(command == 85 ? stats.full_refreshes : stats.refreshed_directories);
+        break;
     }
     ReleaseSRWLockShared(&grep_lock);
     return result;
@@ -703,12 +756,12 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
             state.epoch.volume = &grep_volume_versions[drive_letter_index(scope->path[0])];
             state.epoch.version = scope->volume_version;
         }
-        /* In branch mode an unavailable root stays with Shell until the
-           mounted volume changes. A child can retry on a new query. */
+        /* A rejected volume root stays with Shell until the mount changes.
+           Registered folders can become eligible again on a later query. */
         if (FAILED(scope->unavailable) && (scope->unavailable_generation == generation ||
-            scope->use_branches)) {
+            (scope->use_branches && !scope->path[3]))) {
             InterlockedIncrement(&scope->skipped);
-            if (!scope->use_branches || !(scope = find_or_add_grep_branch(path)))
+            if (!scope->use_branches || !(scope = find_or_add_grep_branch(scope, path, generation)))
                 goto release_folder;
             if (FAILED(scope->unavailable) && scope->unavailable_generation == generation)
                 goto release_folder;
@@ -732,6 +785,7 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
         if (SUCCEEDED(result)) {
+            scope->unavailable = S_OK;
             if (!grep_epoch_current(&state.epoch) || !ReadAcquire(&grep_enabled)) {
                 result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
             } else {
@@ -752,6 +806,8 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
                     if (scope != registered)
                         InterlockedIncrement(&registered->branch_hits);
                     InterlockedIncrement(&grep_hits);
+                    if (registered->use_deep_branches)
+                        release_covered_grep_branches(scope);
                 } else {
                     result = E_OUTOFMEMORY;
                 }
@@ -1058,17 +1114,18 @@ static DWORD add_search_scope(ATOM atom)
     return error;
 }
 
-static DWORD enable_search_branches(size_t slot)
+static DWORD enable_search_branches(size_t slot, BOOL deep)
 {
     DWORD result = ERROR_NOT_SUPPORTED;
     if (!TryAcquireSRWLockExclusive(&grep_lock))
         return ERROR_BUSY;
     GREP_SCOPE *scope = &grep_scopes[slot];
     int letter = drive_letter_index(scope->path[0]);
-    if (letter >= 0 && wcslen(scope->path) == 3 && !ReadAcquire(&grep_enabled)) {
+    if (letter >= 0 && (deep || wcslen(scope->path) == 3) && !ReadAcquire(&grep_enabled)) {
         if (ReadAcquire(&grep_volume_letters) || SetWindowSubclass(search_window, observe_grep_window, 0, 0)) {
             InterlockedOr(&grep_volume_letters, 1L << letter);
             scope->use_branches = TRUE;
+            scope->use_deep_branches = deep;
             result = ERROR_SUCCESS;
         }
     }
@@ -1816,17 +1873,19 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 SetPropW(message->hwnd, L"stdio.lab.index-scope-skipped",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].skipped) + 1));
-            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 83 &&
+            } else if (message->hwnd == search_window &&
+                       (LOWORD(message->lParam) == 83 || LOWORD(message->lParam) == 96) &&
                        HIWORD(message->lParam) < grep_scope_count) {
-                DWORD result = enable_search_branches(HIWORD(message->lParam));
+                DWORD result = enable_search_branches(HIWORD(message->lParam), LOWORD(message->lParam) == 96);
                 SetPropW(message->hwnd, L"stdio.lab.index-enable-branches", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window && LOWORD(message->lParam) == 84 &&
                        HIWORD(message->lParam) < grep_scope_count) {
                 SetPropW(message->hwnd, L"stdio.lab.index-branch-hits",
                          (HANDLE)((UINT_PTR)ReadAcquire(&grep_scopes[HIWORD(message->lParam)].branch_hits) + 1));
             } else if (message->hwnd == search_window &&
-                       (LOWORD(message->lParam) == 85 || LOWORD(message->lParam) == 86)) {
-                UINT_PTR result = read_grep_branch_stat(HIWORD(message->lParam), LOWORD(message->lParam) == 85);
+                       (LOWORD(message->lParam) == 85 || LOWORD(message->lParam) == 86 ||
+                        LOWORD(message->lParam) == 97)) {
+                UINT_PTR result = read_grep_branch_stat(HIWORD(message->lParam), LOWORD(message->lParam));
                 SetPropW(message->hwnd, L"stdio.lab.index-branch-stat", (HANDLE)(result + 1));
             } else if (message->hwnd == search_window &&
                        (LOWORD(message->lParam) == 87 || LOWORD(message->lParam) == 88) &&

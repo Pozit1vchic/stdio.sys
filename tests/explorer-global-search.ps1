@@ -13,6 +13,8 @@ param(
     [switch]$PhysicalReconnect,
     [switch]$CheckFallbackRelease,
     [switch]$MeasureVolumeArrival,
+    [ValidateSet('Stock','Indexed')][string]$NestedFallback,
+    [switch]$RecoverNestedParent,
     [ValidatePattern('^[A-Z]{1,26}$')][string]$NativeScopeOrder,
     [ValidateRange(1, 180)][int]$SearchTimeoutSeconds = 25
 )
@@ -31,6 +33,10 @@ if ($VolumeEvents -and (!$SecondVolumeBranches -or !$MutationRounds -or $Replace
 if ($PhysicalReconnect -and !$ReconnectVolume) { throw 'Physical reconnect requires the reconnect series.' }
 if ($CheckFallbackRelease -and !$SecondVolumeBranches) { throw 'Fallback release requires branch mode.' }
 if ($NativeScopeOrder -and $Active) { throw 'Explicit native scopes are a stock Explorer control.' }
+if ($NestedFallback -and (!$Active -or $SecondVolumeRoot)) {
+    throw 'Nested fallback requires active search with a separately registered test directory.'
+}
+if ($RecoverNestedParent -and $NestedFallback -ne 'Indexed') { throw 'Recovery requires indexed nested fallback.' }
 
 function Wait-UsbPresence([string]$root, [bool]$present) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -98,8 +104,19 @@ try {
         $junction = Join-Path $unsupported 'junction'
         [void](New-Item -ItemType Junction -Path $junction -Target $junctionTarget)
     }
+    if ($NestedFallback) {
+        $extraFolder = Join-Path $second 'nested'
+        [void][IO.Directory]::CreateDirectory($extraFolder)
+        $extraFile = Join-Path $extraFolder $name
+        [void](New-Item -ItemType HardLink -Path $extraFile -Target $other)
+        $junctionTarget = Join-Path $second 'empty'
+        [void][IO.Directory]::CreateDirectory($junctionTarget)
+        $junction = Join-Path $second 'junction'
+        [void](New-Item -ItemType Junction -Path $junction -Target $junctionTarget)
+    }
     $expectedPaths = @($source, $other, $stockFile)
     if ($SecondVolumeRoot) { $expectedPaths += @($extraFile, $unsupportedFile) }
+    if ($NestedFallback) { $expectedPaths += $extraFile }
     $outsideScope = @()
     if ($NativeScopeOrder -and $nativeRoots.Count -eq 1) {
         $outsideScope = @($expectedPaths | Where-Object { [IO.Path]::GetPathRoot($_) -ne $nativeRoots[0] })
@@ -162,8 +179,9 @@ try {
         if($ret){throw "Second search scope refused: $ret"}
         $ret=[ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,79,$registered,'stdio.lab.index-add-scope')
         if($ret -ne 183){throw "Duplicate search scope was not refused: $ret"}
-        if ($SecondVolumeBranches) {
-            $ret = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, (65536+83),
+        if ($SecondVolumeBranches -or $NestedFallback -eq 'Indexed') {
+            $command = if ($SecondVolumeBranches) { 83 } else { 96 }
+            $ret = [ExplorerProcessProbe]::LabCommand($window, $owner, $dll, (65536+$command),
                 'stdio.lab.index-enable-branches')
             if ($ret) { throw "Volume branch mode refused: $ret" }
         }
@@ -173,6 +191,7 @@ try {
     if ($ReplaceBranch) { $rounds += 'ReplacedBranch' }
     if ($ReconnectVolume) { $rounds = 'Initial','VolumeAbsent','VolumeReturned' }
     if ($VolumeEvents) { $rounds += 'NetworkDeviceEvent','VolumeDeviceEvents','OtherVolumeDuringSearch' }
+    if ($RecoverNestedParent) { $rounds = 'Initial','ParentRecovered' }
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
@@ -185,6 +204,12 @@ try {
             [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
         }
         switch ($phase) {
+            'ParentRecovered' {
+                [IO.Directory]::Delete($junction)
+                $location = $expectedFolder = $second
+                $expectedPaths = @($other, $extraFile)
+                $forbiddenPaths = @($source, $stockFile)
+            }
             'RenamedOldName' {
                 $renamedName = "$tag-renamed.txt"
                 $renamedLink = Join-Path $extraFolder $renamedName
@@ -267,6 +292,7 @@ try {
                 [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,51,'stdio.lab.index-pause')
             }
         }
+        $box = $null
         $view.Navigate2($location)
         $clock.Restart()
         do {
@@ -276,7 +302,13 @@ try {
             if(!$box){Start-Sleep -Milliseconds 50}
         } while(!$box -and $clock.ElapsedMilliseconds -lt 12000)
         if(!$box){throw "Search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$expectedFolder'."}
+        [void][ExplorerProcessProbe]::SetForegroundWindow($window)
         $box.SetFocus()
+        $focusClock = [Diagnostics.Stopwatch]::StartNew()
+        while (!$box.Current.HasKeyboardFocus -and $focusClock.ElapsedMilliseconds -lt 2000) {
+            Start-Sleep -Milliseconds 20
+        }
+        if (!$box.Current.HasKeyboardFocus) { throw 'The search box did not take keyboard focus.' }
         $searchValue=$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
         $query='System.FileName:="{0}"' -f $queryName
         [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,77,'stdio.lab.index-observe-roots')
@@ -360,13 +392,13 @@ try {
         $branchHits -= [long]$counters.branchHits
         $counters = $stats
         $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -notin 'Initial','VolumeReturned','VolumeDeviceEvents') { 0 } else { 1 }
-        $volumeFallback = $SecondVolumeRoot -and !$secondHits -and
+        $volumeFallback = ($SecondVolumeRoot -or $NestedFallback) -and !$secondHits -and
             $secondAttempts -eq $expectedRootAttempts -and $secondSkipped -gt 0
         if ($phase -in 'VolumeAbsent','OtherVolumeDuringSearch') {
             $volumeFallback = !$secondHits -and !$secondAttempts -and !$secondSkipped -and
                 $registered.Substring(0, 1) -notin $crawled
         }
-        $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch','NetworkDeviceEvent','VolumeDeviceEvents'
+        $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch','NetworkDeviceEvent','VolumeDeviceEvents','ParentRecovered'
         if ($found.Count -ne $expectedPaths.Count -or
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
             (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
@@ -379,6 +411,21 @@ try {
         $fullRefreshes = $null
         $refreshedDirectories = $null
         $retainedRoot = $null
+        $nestedHits = $null
+        if ($NestedFallback) {
+            $clock.Restart()
+            do {
+                $nestedHits = [ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,97,$extraFolder,'stdio.lab.index-branch-stat')
+                if ($nestedHits -eq ([uint32]::MaxValue - 1)) { Start-Sleep -Milliseconds 20 }
+            } until ($nestedHits -ne ([uint32]::MaxValue - 1) -or $clock.ElapsedMilliseconds -ge 2000)
+            $expectsNestedIndex = $NestedFallback -eq 'Indexed' -and $phase -ne 'ParentRecovered'
+            if (($expectsNestedIndex -and ($nestedHits -lt 1 -or $nestedHits -gt $branchHits)) -or
+                (!$expectsNestedIndex -and ($nestedHits -ne ([uint32]::MaxValue - 2) -or $branchHits)) -or
+                ($phase -eq 'ParentRecovered' -and !$secondHits)) {
+                throw "Unexpected nested index hits: $nestedHits for mode $NestedFallback."
+            }
+            if (!$expectsNestedIndex) { $nestedHits = 0 }
+        }
         if ($CheckFallbackRelease) {
             $clock.Restart()
             do {
@@ -421,6 +468,8 @@ try {
             SecondScopeAttempts=$secondAttempts
             SecondScopeSkipped=$secondSkipped
             BranchHits=$branchHits
+            NestedBranchHits=$nestedHits
+            NestedResultMs=$(if ($NestedFallback) { $foundAt[$extraFile] } else { $null })
             UnsupportedResultMs=$(if ($unsupportedFile) { $foundAt[$unsupportedFile] })
             StockResultMs=$foundAt[$stockFile]
             ProcessCpuMs=$cpu
@@ -439,7 +488,7 @@ try {
             BusyAtExit=$view.Busy
             FirstScope=$found.Contains($source)
             SecondScope=$found.Contains($other)
-        } | ConvertTo-Json -Compress:($MutationRounds -or $ReconnectVolume)
+        } | ConvertTo-Json -Compress:($MutationRounds -or $ReconnectVolume -or $RecoverNestedParent)
     }
 } finally {
     $restoreError=$null
