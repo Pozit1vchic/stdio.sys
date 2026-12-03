@@ -12,6 +12,10 @@ typedef HRESULT (*DIRECTORY_SEARCH_MATCH)(void *context, PCIDLIST_ABSOLUTE id, P
 HRESULT directory_search_open(PCWSTR path, DIRECTORY_SEARCH **search);
 void directory_search_close(DIRECTORY_SEARCH *search);
 
+/* Suspend directory notifications during device removal. The search owner
+   keeps the scope alive while this runs. A cancelled removal allows reopening. */
+void directory_search_device_removal(DIRECTORY_SEARCH *search, BOOL pending);
+
 /* Reports whether the last refresh completed. This is not a freshness check. */
 BOOL directory_search_has_snapshot(const DIRECTORY_SEARCH *search);
 

@@ -4,6 +4,7 @@
 #include "exact_name_query.h"
 #include "native_stat.h"
 #include <shlobj.h>
+#include <cfgmgr32.h>
 #include <winioctl.h>
 #include <winternl.h>
 #include <stddef.h>
@@ -23,6 +24,8 @@
 
 NTSYSAPI NTSTATUS NTAPI RtlHashUnicodeString(const UNICODE_STRING *string, BOOLEAN ignore_case,
                                            ULONG algorithm, ULONG *hash);
+
+typedef struct SEARCH_DEVICE_REGISTRATION SEARCH_DEVICE_REGISTRATION;
 
 typedef struct {
     DWORDLONG id;
@@ -65,8 +68,11 @@ typedef struct {
     const wchar_t *directory;
     const wchar_t *watch_path;
     HANDLE directory_watch;
+    SRWLOCK watch_lock;
+    HCMNOTIFICATION removal_notification;
+    SEARCH_DEVICE_REGISTRATION *removal_context;
     OVERLAPPED notification;
-    BOOL watch_pending;
+    BOOL watch_pending, removal_pending;
     DWORDLONG watched_root;
     DWORD watched_volume;
     ULONGLONG full_refreshes, refreshed_directories;
@@ -82,6 +88,11 @@ struct DIRECTORY_SEARCH {
     INDEX index;
     wchar_t *path, *prefix;
     BOOL ready;
+};
+
+struct SEARCH_DEVICE_REGISTRATION {
+    SRWLOCK lock;
+    DIRECTORY_SEARCH *scope;
 };
 
 static BOOL index_cancelled(const INDEX *index)
@@ -838,6 +849,37 @@ static DWORD finish_watch_read(INDEX *index, DIRECTORY_CHANGES *changes)
     return arm_directory_watch(index);
 }
 
+static BOOL directory_watch_active(INDEX *index)
+{
+    AcquireSRWLockShared(&index->watch_lock);
+    BOOL active = index->watch_pending;
+    ReleaseSRWLockShared(&index->watch_lock);
+    return active;
+}
+
+static DWORD poll_directory_watch(INDEX *index, DIRECTORY_CHANGES *changes, BOOL *dirty)
+{
+    DWORD error = ERROR_NOT_READY;
+    AcquireSRWLockExclusive(&index->watch_lock);
+    if (index->watch_pending) {
+        DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
+        if (state == WAIT_TIMEOUT) {
+            if (dirty)
+                *dirty = FALSE;
+            error = ERROR_SUCCESS;
+        } else if (state == WAIT_FAILED) {
+            error = GetLastError();
+        } else if (changes) {
+            *dirty = TRUE;
+            error = finish_watch_read(index, changes);
+        } else {
+            error = ERROR_RETRY;
+        }
+    }
+    ReleaseSRWLockExclusive(&index->watch_lock);
+    return error;
+}
+
 typedef struct {
     INDEX *index;
     size_t directories_seen;
@@ -971,16 +1013,12 @@ static DWORD snapshot_refresh(INDEX *index, BOOL initial)
         return error;
     for (attempt = 0; attempt < 3; ++attempt) {
         DIRECTORY_CHANGES changes = {0};
-        DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
-        if (state == WAIT_FAILED)
-            return GetLastError();
-        if (state == WAIT_OBJECT_0) {
-            error = finish_watch_read(index, &changes);
-            if (error)
-                return error;
-        } else if (!initial) {
+        BOOL dirty;
+        error = poll_directory_watch(index, &changes, &dirty);
+        if (error)
+            return error;
+        if (!dirty && !initial)
             return ERROR_SUCCESS;
-        }
         error = initial || changes.rebuild ? ERROR_RETRY : refresh_changed_directories(index, &changes);
         if (error == ERROR_CANCELLED)
             return error;
@@ -995,7 +1033,8 @@ static DWORD snapshot_refresh(INDEX *index, BOOL initial)
         }
         initial = FALSE;
     }
-    return WaitForSingleObject(index->notification.hEvent, 0) == WAIT_TIMEOUT ? ERROR_SUCCESS : ERROR_BUSY;
+    error = poll_directory_watch(index, NULL, NULL);
+    return error == ERROR_RETRY ? ERROR_BUSY : error;
 }
 
 static DWORD commands(INDEX *index, const wchar_t *storage_path)
@@ -1073,7 +1112,7 @@ static DWORD commands(INDEX *index, const wchar_t *storage_path)
     return error;
 }
 
-static void stop_directory_watch(INDEX *index)
+static void close_watch_handle(INDEX *index)
 {
     if (index->watch_pending) {
         DWORD bytes;
@@ -1087,15 +1126,112 @@ static void stop_directory_watch(INDEX *index)
     }
 }
 
+static BOOL stop_directory_watch(INDEX *index)
+{
+    AcquireSRWLockExclusive(&index->watch_lock);
+    close_watch_handle(index);
+    ReleaseSRWLockExclusive(&index->watch_lock);
+    /* Unregistration waits for callbacks, which acquire watch_lock. */
+    if (index->removal_notification) {
+        SEARCH_DEVICE_REGISTRATION *context = index->removal_context;
+        AcquireSRWLockExclusive(&context->lock);
+        context->scope = NULL;
+        ReleaseSRWLockExclusive(&context->lock);
+        if (CM_Unregister_Notification(index->removal_notification) == CR_SUCCESS)
+            free(context);
+        /* On an unregister failure, a late callback still needs its context. */
+        index->removal_notification = NULL;
+        index->removal_context = NULL;
+    }
+    AcquireSRWLockExclusive(&index->watch_lock);
+    BOOL pending = index->removal_pending;
+    index->removal_pending = FALSE;
+    ReleaseSRWLockExclusive(&index->watch_lock);
+    return pending;
+}
+
+static void set_device_removal(DIRECTORY_SEARCH *scope, BOOL pending, BOOL release_watch)
+{
+    INDEX *index = &scope->index;
+    AcquireSRWLockExclusive(&index->watch_lock);
+    index->removal_pending = pending;
+    if (release_watch)
+        close_watch_handle(index);
+    ReleaseSRWLockExclusive(&index->watch_lock);
+}
+
+void directory_search_device_removal(DIRECTORY_SEARCH *scope, BOOL pending)
+{
+    set_device_removal(scope, pending, pending);
+}
+
+static DWORD CALLBACK on_search_device_change(HCMNOTIFICATION registration, void *context,
+                                             CM_NOTIFY_ACTION action, CM_NOTIFY_EVENT_DATA *event,
+                                             DWORD size)
+{
+    UNREFERENCED_PARAMETER(registration);
+    UNREFERENCED_PARAMETER(event);
+    UNREFERENCED_PARAMETER(size);
+    SEARCH_DEVICE_REGISTRATION *device = context;
+    AcquireSRWLockShared(&device->lock);
+    DIRECTORY_SEARCH *scope = device->scope;
+    if (scope) {
+        if (action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVE || action == CM_NOTIFY_ACTION_DEVICEREMOVEPENDING)
+            directory_search_device_removal(scope, TRUE);
+        else if (action == CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED)
+            directory_search_device_removal(scope, FALSE);
+        else if (action == CM_NOTIFY_ACTION_DEVICEREMOVECOMPLETE)
+            set_device_removal(scope, FALSE, TRUE);
+    }
+    ReleaseSRWLockShared(&device->lock);
+    return ERROR_SUCCESS;
+}
+
+static DWORD register_search_device(DIRECTORY_SEARCH *scope, HANDLE watch)
+{
+    CM_NOTIFY_FILTER filter = { .cbSize = sizeof(filter), .FilterType = CM_NOTIFY_FILTER_TYPE_DEVICEHANDLE };
+    HCMNOTIFICATION notification;
+    SEARCH_DEVICE_REGISTRATION *context = calloc(1, sizeof(*context));
+    if (!context)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    context->scope = scope;
+    /* A callback may close the watch before registration returns. Keep the
+       registration input valid until the call completes. */
+    HANDLE process = GetCurrentProcess();
+    if (!DuplicateHandle(process, watch, process, &filter.u.DeviceHandle.hTarget,
+                         0, FALSE, DUPLICATE_SAME_ACCESS)) {
+        DWORD error = GetLastError();
+        free(context);
+        return error;
+    }
+    CONFIGRET result = CM_Register_Notification(&filter, context, on_search_device_change,
+                                                &notification);
+    CloseHandle(filter.u.DeviceHandle.hTarget);
+    if (result != CR_SUCCESS) {
+        free(context);
+        return ERROR_NOT_SUPPORTED;
+    }
+    scope->index.removal_notification = notification;
+    scope->index.removal_context = context;
+    return ERROR_SUCCESS;
+}
+
 static DWORD start_directory_watch(DIRECTORY_SEARCH *scope)
 {
     INDEX *index = &scope->index;
     wchar_t *path = scope->path;
     BY_HANDLE_FILE_INFORMATION identity;
+    HANDLE watch;
     DWORD error;
 
+    AcquireSRWLockShared(&index->watch_lock);
+    BOOL pending = index->removal_pending;
+    ReleaseSRWLockShared(&index->watch_lock);
+    if (pending)
+        return ERROR_NOT_READY;
     /* Finish the old read before reusing its OVERLAPPED and notification buffer. */
-    stop_directory_watch(index);
+    if (stop_directory_watch(index))
+        return ERROR_NOT_READY;
     if (index->shell_scope) {
         wchar_t fs[16];
         HANDLE handle;
@@ -1116,17 +1252,36 @@ static DWORD start_directory_watch(DIRECTORY_SEARCH *scope)
     error = directory_identity(path, &index->watched_root, &index->watched_volume);
     if (error)
         return error;
-    index->directory_watch = CreateFileW(path, FILE_LIST_DIRECTORY,
+    watch = CreateFileW(path, FILE_LIST_DIRECTORY,
                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
                                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT |
                                          FILE_FLAG_OVERLAPPED, NULL);
-    if (index->directory_watch == INVALID_HANDLE_VALUE ||
-        !GetFileInformationByHandle(index->directory_watch, &identity))
+    if (watch == INVALID_HANDLE_VALUE)
         return GetLastError();
-    if ((((DWORDLONG)identity.nFileIndexHigh << 32) | identity.nFileIndexLow) != index->watched_root ||
-        identity.dwVolumeSerialNumber != index->watched_volume)
-        return ERROR_RETRY;
-    return arm_directory_watch(index);
+    if (!GetFileInformationByHandle(watch, &identity)) {
+        error = GetLastError();
+    } else if ((((DWORDLONG)identity.nFileIndexHigh << 32) | identity.nFileIndexLow) != index->watched_root ||
+               identity.dwVolumeSerialNumber != index->watched_volume) {
+        error = ERROR_RETRY;
+    }
+    if (error) {
+        CloseHandle(watch);
+        return error;
+    }
+    AcquireSRWLockExclusive(&index->watch_lock);
+    index->directory_watch = watch;
+    ReleaseSRWLockExclusive(&index->watch_lock);
+    if (index->shell_scope) {
+        error = register_search_device(scope, watch);
+        if (error) {
+            stop_directory_watch(index);
+            return error;
+        }
+    }
+    AcquireSRWLockExclusive(&index->watch_lock);
+    error = index->directory_watch == INVALID_HANDLE_VALUE ? ERROR_NOT_READY : arm_directory_watch(index);
+    ReleaseSRWLockExclusive(&index->watch_lock);
+    return error;
 }
 
 static DWORD open_directory_scope(DIRECTORY_SEARCH *scope, const wchar_t *input)
@@ -1265,13 +1420,13 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     index = &search->index;
     if (index_cancelled(index))
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
-    error = index->watch_pending ? snapshot_refresh(index, !search->ready) : ERROR_FILE_INVALID;
+    error = directory_watch_active(index) ? snapshot_refresh(index, !search->ready) : ERROR_FILE_INVALID;
     if (error == ERROR_FILE_INVALID) {
         error = start_directory_watch(search);
         if (!error)
             error = snapshot_refresh(index, TRUE);
     }
-    if (error || !index->watch_pending) {
+    if (error || !directory_watch_active(index)) {
         search->ready = FALSE;
         clear_entries(index);
         return HRESULT_FROM_WIN32(error ? error : ERROR_RETRY);
@@ -1328,14 +1483,14 @@ static HRESULT search_exact_name(DIRECTORY_SEARCH *search, PCWSTR name, IShellIt
     if (SUCCEEDED(hr) && index_cancelled(index))
         hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     if (SUCCEEDED(hr)) {
-        DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
-        if (state == WAIT_TIMEOUT) {
+        error = poll_directory_watch(index, NULL, NULL);
+        if (!error) {
             if (items) {
                 *items = array;
                 array = NULL;
             }
         } else {
-            hr = HRESULT_FROM_WIN32(state == WAIT_FAILED ? GetLastError() : ERROR_RETRY);
+            hr = HRESULT_FROM_WIN32(error);
         }
     }
 done:
@@ -1517,10 +1672,9 @@ HRESULT directory_search_combine(DIRECTORY_SEARCH *const *scopes, size_t count, 
         }
     }
     for (size_t i = 0; i < unique_count; ++i) {
-        const INDEX *index = &unique[i]->index;
-        DWORD state = WaitForSingleObject(index->notification.hEvent, 0);
-        if (state != WAIT_TIMEOUT || !index->watch_pending) {
-            hr = HRESULT_FROM_WIN32(state == WAIT_FAILED ? GetLastError() : ERROR_RETRY);
+        DWORD error = poll_directory_watch(&unique[i]->index, NULL, NULL);
+        if (error) {
+            hr = HRESULT_FROM_WIN32(error);
             goto done;
         }
     }

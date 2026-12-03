@@ -75,7 +75,8 @@ static BOOL cancel_search_on_probe(void *context)
 
 static BOOL combine_search_test(IQueryParser *parser, PCWSTR second_parent, PCWSTR child, PCWSTR same_name)
 {
-    WCHAR other[MAX_PATH], alias[MAX_PATH], moved[MAX_PATH], moved_alias[MAX_PATH], replacement[MAX_PATH];
+    WCHAR other[MAX_PATH], alias[MAX_PATH], moved[MAX_PATH], moved_alias[MAX_PATH];
+    WCHAR replacement[MAX_PATH], after_removal[MAX_PATH];
     DIRECTORY_SEARCH *scopes[4] = {0};
     IQuerySolution *solution = NULL;
     ICondition *condition = NULL;
@@ -89,6 +90,7 @@ static BOOL combine_search_test(IQueryParser *parser, PCWSTR second_parent, PCWS
         swprintf_s(moved, ARRAYSIZE(moved), L"%ls\\search-other-renamed", second_parent) < 0 ||
         swprintf_s(moved_alias, ARRAYSIZE(moved_alias), L"%ls\\тест.txt", moved) < 0 ||
         swprintf_s(replacement, ARRAYSIZE(replacement), L"%ls\\replacement.txt", other) < 0 ||
+        swprintf_s(after_removal, ARRAYSIZE(after_removal), L"%ls\\after-removal.txt", other) < 0 ||
         !CreateDirectoryW(other, NULL))
         return FALSE;
     if (!make_file(alias, "second scope", 12) ||
@@ -124,7 +126,22 @@ static BOOL combine_search_test(IQueryParser *parser, PCWSTR second_parent, PCWS
         !shell_results_are(items, replacement, NULL))
         goto done;
     directory_search_get_stats(scopes[1], &stats);
-    ok = stats.full_refreshes == 2 && stats.refreshed_directories == 0;
+    if (stats.full_refreshes != 2 || stats.refreshed_directories != 0)
+        goto done;
+    before = items;
+    directory_search_device_removal(scopes[1], TRUE);
+    if (query_shell_index(parser, scopes[1], L"System.FileName:=\"replacement.txt\"", &items) !=
+            HRESULT_FROM_WIN32(ERROR_NOT_READY) || items != before || !MoveFileW(replacement, after_removal))
+        goto done;
+    directory_search_device_removal(scopes[1], FALSE);
+    IShellItemArray_Release(items);
+    items = NULL;
+    if (query_shell_index(parser, scopes[1], L"System.FileName:=\"replacement.txt\"", &items) != S_FALSE || items ||
+        query_shell_index(parser, scopes[1], L"System.FileName:=\"after-removal.txt\"", &items) != S_OK ||
+        !shell_results_are(items, after_removal, NULL))
+        goto done;
+    directory_search_get_stats(scopes[1], &stats);
+    ok = stats.full_refreshes == 3 && stats.refreshed_directories == 0;
 done:
     if (items)
         IShellItemArray_Release(items);
@@ -138,8 +155,10 @@ done:
     DeleteFileW(renamed ? moved_alias : alias);
     if (renamed)
         RemoveDirectoryW(moved);
-    if (replaced)
+    if (replaced) {
         DeleteFileW(replacement);
+        DeleteFileW(after_removal);
+    }
     if (!renamed || replaced)
         RemoveDirectoryW(other);
     return ok;
