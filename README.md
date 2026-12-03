@@ -4,6 +4,8 @@ Preview для Windows 11 x64, начиная с 24H2, с основным пу�
 
 ## Установка Preview
 
+Архив и отдельная контрольная сумма SHA-256 опубликованы в [GitHub Releases](https://github.com/Pozit1vchic/stdio.sys/releases/tag/v1.0.0-preview.3). Результаты замеров и проверенные конфигурации приведены в [отчёте по Preview](docs/preview-validation.md).
+
 Распакуй архив `stdio-1.0.0-preview.3-windows-x64.zip` в отдельную папку. Из этой папки в обычном 64-битном PowerShell запусти:
 
 ```powershell
