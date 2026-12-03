@@ -13,6 +13,7 @@ param(
     [switch]$PhysicalReconnect,
     [switch]$CheckFallbackRelease,
     [switch]$MeasureVolumeArrival,
+    [ValidatePattern('^[A-Z]{1,26}$')][string]$NativeScopeOrder,
     [ValidateRange(1, 180)][int]$SearchTimeoutSeconds = 25
 )
 
@@ -29,6 +30,7 @@ if ($VolumeEvents -and (!$SecondVolumeBranches -or !$MutationRounds -or $Replace
 }
 if ($PhysicalReconnect -and !$ReconnectVolume) { throw 'Physical reconnect requires the reconnect series.' }
 if ($CheckFallbackRelease -and !$SecondVolumeBranches) { throw 'Fallback release requires branch mode.' }
+if ($NativeScopeOrder -and $Active) { throw 'Explicit native scopes are a stock Explorer control.' }
 
 function Wait-UsbPresence([string]$root, [bool]$present) {
     $clock = [Diagnostics.Stopwatch]::StartNew()
@@ -43,6 +45,18 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
 $computer=$shell.Namespace(17).Self.Path
+if ($NativeScopeOrder) {
+    $helperPath = Join-Path (Split-Path -Parent $LabSearchDll) 'stdio_search_scope_lab.exe'
+    $nativeScopeHelper = (Resolve-Path -LiteralPath $helperPath).ProviderPath
+    $mountedRoots = @($shell.Namespace(17).Items() | ForEach-Object { [string]$_.Path } |
+        Where-Object { $_ -match '^[A-Za-z]:\\$' })
+    $nativeRoots = @($NativeScopeOrder.ToCharArray() | ForEach-Object { "${_}:\" })
+    if ($nativeRoots.Count -eq 1) {
+        if ($nativeRoots[0] -notin $mountedRoots) { throw 'The single-volume scope must be visible in This PC.' }
+    } elseif (@(Compare-Object $mountedRoots $nativeRoots).Count) {
+        throw 'The multi-volume scopes must match the drive roots visible in This PC.'
+    }
+}
 $tag='stdio-global-'+[guid]::NewGuid().ToString('N')
 $name=$tag+'.txt'
 $first=Join-Path (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath $tag
@@ -86,6 +100,12 @@ try {
     }
     $expectedPaths = @($source, $other, $stockFile)
     if ($SecondVolumeRoot) { $expectedPaths += @($extraFile, $unsupportedFile) }
+    $outsideScope = @()
+    if ($NativeScopeOrder -and $nativeRoots.Count -eq 1) {
+        $outsideScope = @($expectedPaths | Where-Object { [IO.Path]::GetPathRoot($_) -ne $nativeRoots[0] })
+        $expectedPaths = @($expectedPaths | Where-Object { [IO.Path]::GetPathRoot($_) -eq $nativeRoots[0] })
+        if (!$expectedPaths) { throw 'No fixture path lies on the selected drive.' }
+    }
     $existing=@(Get-Process explorer | Select-Object -ExpandProperty Id)
     Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$first`""
     $clock=[Diagnostics.Stopwatch]::StartNew()
@@ -156,7 +176,7 @@ try {
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
-        $forbiddenPaths = @()
+        $forbiddenPaths = $outsideScope
         $expectedBranchHits = 2
         $location = 'shell:MyComputerFolder'
         $expectedFolder = $computer
@@ -263,7 +283,12 @@ try {
         $proc.Refresh()
         $cpuBefore=$proc.TotalProcessorTime.TotalMilliseconds
         $clock.Restart()
-        $searchValue.SetValue($query)
+        if ($NativeScopeOrder) {
+            & $nativeScopeHelper ($window.ToInt64().ToString('X')) $owner $NativeScopeOrder $queryName
+            if ($LASTEXITCODE) { throw "Native scope navigation failed: $LASTEXITCODE" }
+        } else {
+            $searchValue.SetValue($query)
+        }
         $callTime=$clock.Elapsed.TotalMilliseconds
         if ($phase -eq 'OtherVolumeDuringSearch') {
             $checkpoint = [Diagnostics.Stopwatch]::StartNew()
@@ -406,6 +431,7 @@ try {
             ReplacementResultMs=$(if ($replacement) { $foundAt[$replacement] } else { $null })
             ExplorerPID=$owner
             Root=$computer
+            ExplicitScopes=$nativeRoots
             Query=$query
             Scope=$view.LocationURL
             CallMs=[Math]::Round($callTime,2)
