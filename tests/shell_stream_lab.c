@@ -5,6 +5,7 @@
 #include "engine.h"
 #include "io_budget.h"
 #include "directory_search.h"
+#include "explorer_activation.h"
 #include <shlobj.h>
 #include <bcrypt.h>
 #include <commctrl.h>
@@ -233,6 +234,7 @@ static SEARCH_NOTIFY stock_search_notify;
 static SEARCH_TIMER stock_search_timer;
 static HWND search_window;
 static BYTE *search_shell;
+static HANDLE search_activation;
 static int32_t search_notify_operand, search_timer_operand;
 static DWORD search_thread;
 static volatile LONG search_timer_delay, search_timer_hits;
@@ -986,7 +988,7 @@ static DWORD check_search_timer_host(HMODULE shell)
     return ERROR_SUCCESS;
 }
 
-static DWORD install_search_timer(HWND window)
+static DWORD install_search_timer(HWND window, PCWSTR guard_directory)
 {
     static const BYTE indirect_jump[] = {0xFF, 0x25, 0, 0, 0, 0};
     BYTE *shell = (BYTE *)GetModuleHandleW(L"shell32.dll"), *notify, *timer, *stub;
@@ -1009,10 +1011,15 @@ static DWORD install_search_timer(HWND window)
         memcmp(timer, search_timer_code, sizeof(search_timer_code)) ||
         original_timer != (SEARCH_TIMER)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetTimer"))
         return ERROR_REVISION_MISMATCH;
+    if (search_window && (shell != search_shell || original_timer != stock_search_timer))
+        return ERROR_REVISION_MISMATCH;
+    if (guard_directory) {
+        error = explorer_activation_begin(guard_directory, &search_activation);
+        if (error)
+            return error;
+    }
     if (search_window) {
         /* Restoration leaves the original trampolines valid for calls already in flight. */
-        if (shell != search_shell || original_timer != stock_search_timer)
-            return ERROR_REVISION_MISMATCH;
         goto activate;
     }
 
@@ -1024,8 +1031,11 @@ static DWORD install_search_timer(HWND window)
     parameter.Pointer = &range;
     stub = VirtualAlloc2(GetCurrentProcess(), NULL, 4096, MEM_COMMIT | MEM_RESERVE,
                          PAGE_READWRITE, &parameter, 1);
-    if (!stub)
-        return GetLastError();
+    if (!stub) {
+        error = GetLastError();
+        explorer_activation_end(&search_activation);
+        return error;
+    }
     memcpy(stub, indirect_jump, sizeof(indirect_jump));
     memcpy(stub + sizeof(indirect_jump), &notify_target, sizeof(notify_target));
     memcpy(stub + SEARCH_TIMER_POINTER, &timer_target, sizeof(timer_target));
@@ -1038,6 +1048,7 @@ static DWORD install_search_timer(HWND window)
                            (PCWSTR)search_notify, &pinned)) {
         error = GetLastError();
         VirtualFree(stub, 0, MEM_RELEASE);
+        explorer_activation_end(&search_activation);
         return error;
     }
     stock_search_notify = (SEARCH_NOTIFY)(stub + SEARCH_STOCK_NOTIFY);
@@ -1050,8 +1061,8 @@ static DWORD install_search_timer(HWND window)
                                      (intptr_t)(timer + sizeof(search_timer_code)));
 activate:
     error = write_search_operands(notify, timer, search_notify_operand, search_timer_operand);
-    if (error)
-        remove_search_timer();
+    if (error && !remove_search_timer())
+        explorer_activation_end(&search_activation);
     return error;
 }
 
@@ -1800,7 +1811,14 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
             } else if (message->lParam == 14) {
                 SetPropW(message->hwnd, L"stdio.lab.walk-finished", (HANDLE)((UINT_PTR)ReadAcquire64(&walk_finished) + 1));
             } else if (message->lParam == 15) {
-                DWORD result = install_search_timer(message->hwnd);
+                DWORD result = install_search_timer(message->hwnd, NULL);
+                SetPropW(message->hwnd, L"stdio.lab.search-install", (HANDLE)((UINT_PTR)result + 1));
+            } else if (LOWORD(message->lParam) == 100) {
+                WCHAR directory[MAX_PATH];
+                DWORD result = ERROR_INVALID_NAME;
+                UINT length = GlobalGetAtomNameW(HIWORD(message->lParam), directory, ARRAYSIZE(directory));
+                if (length && length < ARRAYSIZE(directory) - 1)
+                    result = install_search_timer(message->hwnd, directory);
                 SetPropW(message->hwnd, L"stdio.lab.search-install", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window &&
                        (message->lParam == 16 || message->lParam == 17 || message->lParam == 29 ||
@@ -1822,6 +1840,8 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                          (HANDLE)((UINT_PTR)ReadAcquire(&search_timer_last) + 1));
             } else if (message->hwnd == search_window && message->lParam == 19) {
                 DWORD result = remove_search_timer();
+                if (!result)
+                    result = explorer_activation_end(&search_activation);
                 SetPropW(message->hwnd, L"stdio.lab.search-remove", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->lParam == 20) {
                 DWORD result = install_copy_accounting(message->hwnd);

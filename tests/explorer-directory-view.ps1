@@ -9,6 +9,7 @@ param(
     [switch]$CheckSearchFallback,
     [switch]$CheckSearchReactivation,
     [switch]$CheckSearchProcessExit,
+    [switch]$CheckSearchCrashGuard,
     [switch]$CheckSearchCompatibilityFallback,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
@@ -51,6 +52,10 @@ if ($CheckIndexCancellation -and (!$CompareAdaptiveTimer -or !$CheckSearchReplac
     throw 'The index cancellation check requires the adaptive replacement comparison.'
 }
 if ($SearchRename) { $Search = $true }
+if ($CheckSearchCrashGuard) {
+    $CheckSearchReactivation = $true
+    $CheckSearchProcessExit = $true
+}
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
 if ($CheckSearchReactivation -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex -or $Rounds -lt 2)) {
     throw 'Reactivation requires paired search-timer rounds without the index experiment.'
@@ -279,6 +284,7 @@ $parent = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $root = Join-Path $parent ('stdio-view-' + [Guid]::NewGuid().ToString('N'))
 $target = Join-Path $root 'large'
 $control = Join-Path $root 'empty'
+$guardDirectory = if ($CheckSearchCrashGuard) { Join-Path $root 'activation' }
 $shell = New-Object -ComObject Shell.Application
 $scope = [Windows.Automation.TreeScope]::Descendants
 $originalName = 'fixture-00000.bin'
@@ -342,6 +348,17 @@ function Restore-NativeSearchTimer {
         [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7)) -ne $originalTimer) {
         throw 'The native search calls were not restored.'
     }
+    if ($CheckSearchCrashGuard -and [IO.File]::Exists($activationMarker)) {
+        throw 'Graceful restoration left a crash marker behind.'
+    }
+}
+
+function Invoke-SearchInstall([IntPtr]$WindowHandle, [uint32]$ProcessId) {
+    if ($CheckSearchCrashGuard) {
+        return [ExplorerProcessProbe]::LabCommandWithPath($WindowHandle, $ProcessId, $labPath, 100,
+            $guardDirectory, 'stdio.lab.search-install')
+    }
+    [ExplorerProcessProbe]::LabCommand($WindowHandle, $ProcessId, $labPath, 15, 'stdio.lab.search-install')
 }
 
 try {
@@ -371,7 +388,11 @@ try {
         $timerCall = [IntPtr]::Add($shellImage.BaseAddress, $timerOffset)
         $originalNotify = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5))
         $originalTimer = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7))
-        $install = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 15, 'stdio.lab.search-install')
+        if ($CheckSearchCrashGuard) {
+            [void][IO.Directory]::CreateDirectory($guardDirectory)
+            $activationMarker = Join-Path $guardDirectory "active-$owner.guard"
+        }
+        $install = Invoke-SearchInstall $window $owner
         $labReady = $install -eq 0
         if ($CheckSearchCompatibilityFallback) {
             if ($install -ne 1306) { throw "Expected ERROR_REVISION_MISMATCH, received $install." }
@@ -461,7 +482,7 @@ try {
         } "Explorer did not return to the control folder before round $round.")
         if ($CheckSearchReactivation -and $round -gt 1) {
             Restore-NativeSearchTimer
-            $install = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 15, 'stdio.lab.search-install')
+            $install = Invoke-SearchInstall $window $owner
             if ($install) { throw "The search timer could not reactivate in round $round, Win32 error $install." }
         }
         if ($CheckIndexRename -and $round -gt 1) {
@@ -882,6 +903,31 @@ try {
     }
     if ($CheckSearchProcessExit) {
         [void](Wait-TestValue { !$view.Busy -and $view.Document.Folder.Self.Path -eq $control })
+        if ($CheckSearchCrashGuard) {
+            $peerDirectory = Join-Path $root 'activation-peer'
+            [void][IO.Directory]::CreateDirectory($peerDirectory)
+            $existing = @(Get-Process explorer | Select-Object -ExpandProperty Id)
+            Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$peerDirectory`""
+            $peer = Wait-TestValue { Find-TestWindow $shell $peerDirectory } 'The second Explorer did not open.'
+            $peerWindow = [IntPtr]$peer.HWND
+            [uint32]$peerOwner = 0
+            [void][ExplorerViewOwner]::GetWindowThreadProcessId($peerWindow, [ref]$peerOwner)
+            if (!$peerOwner -or $peerOwner -in $existing) { throw 'The second window was not isolated.' }
+            try {
+                $peerMarker = Join-Path $guardDirectory "active-$peerOwner.guard"
+                $peerStatus = Invoke-SearchInstall $peerWindow $peerOwner
+                if ($peerStatus -or ![IO.File]::Exists($peerMarker)) {
+                    throw "A healthy active process prevented a second activation (error $peerStatus)."
+                }
+                $peerStatus = [ExplorerProcessProbe]::LabCommand($peerWindow, $peerOwner, $labPath, 19, 'stdio.lab.search-remove')
+                if ($peerStatus -or [IO.File]::Exists($peerMarker) -or ![IO.File]::Exists($activationMarker)) {
+                    throw 'Removing the second activation did not preserve the first.'
+                }
+            } finally {
+                $peer.Quit()
+                [IO.Directory]::Delete($peerDirectory)
+            }
+        }
         $searchValue = Open-SearchBox
         $baseline = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 18, 'stdio.lab.search-hits')
         [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 16, 'stdio.lab.search-mode')
@@ -913,6 +959,9 @@ try {
         if (!$explorer.WaitForExit(5000)) { throw 'The isolated Explorer did not exit.' }
         $labReady = $false
         $view = $null
+        if ($CheckSearchCrashGuard -and ![IO.File]::Exists($activationMarker)) {
+            throw 'Process termination did not leave its crash marker.'
+        }
 
         $restartClock = [Diagnostics.Stopwatch]::StartNew()
         $existing = @(Get-Process explorer | Select-Object -ExpandProperty Id)
@@ -931,6 +980,13 @@ try {
         }
         $newNotifyCall = [IntPtr]::Add($shellImage.BaseAddress, $notifyOffset)
         $newTimerCall = [IntPtr]::Add($shellImage.BaseAddress, $timerOffset)
+        if ($CheckSearchCrashGuard) {
+            $retry = Invoke-SearchInstall $window $newOwner
+            if ($retry -ne 995) { throw "Expected ERROR_OPERATION_ABORTED after the crash, received $retry." }
+            if ([IO.File]::Exists((Join-Path $guardDirectory "active-$newOwner.guard"))) {
+                throw 'An activation blocked by a crash left a new marker.'
+            }
+        }
         if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($newOwner, $newNotifyCall, 5)) -ne $originalNotify -or
             [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($newOwner, $newTimerCall, 7)) -ne $originalTimer) {
             throw 'The restarted Explorer did not have the original search code.'
@@ -984,6 +1040,10 @@ try {
         [IO.Directory]::Delete($target)
     }
     if ([IO.Directory]::Exists($control)) { [IO.Directory]::Delete($control) }
+    if ($guardDirectory -and [IO.Directory]::Exists($guardDirectory)) {
+        if ($activationMarker) { [IO.File]::Delete($activationMarker) }
+        [IO.Directory]::Delete($guardDirectory)
+    }
     $labMapped = $false
     if ($labDirectory -and [IO.Directory]::Exists($labDirectory)) {
         try {
