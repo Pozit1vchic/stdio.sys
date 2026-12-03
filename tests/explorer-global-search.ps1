@@ -7,7 +7,8 @@ param(
     [switch]$SecondVolumeBranches,
     [switch]$MutationRounds,
     [switch]$ReplaceBranch,
-    [switch]$ExpectReplacementFallback
+    [switch]$ExpectReplacementFallback,
+    [switch]$ReconnectVolume
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
@@ -17,6 +18,7 @@ if ($SecondVolumeBranches -and !$SecondVolumeRoot) { throw 'Branch testing requi
 if ($MutationRounds -and !$SecondVolumeRoot) { throw 'Mutation testing requires a volume-root scope.' }
 if ($ReplaceBranch -and (!$MutationRounds -or !$SecondVolumeBranches)) { throw 'Replacement requires branch mutation rounds.' }
 if ($ExpectReplacementFallback -and !$ReplaceBranch) { throw 'Replacement fallback requires a replacement round.' }
+if ($ReconnectVolume -and (!$SecondVolumeBranches -or $MutationRounds)) { throw 'Reconnect requires branch mode in a separate series.' }
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -119,11 +121,14 @@ try {
     }
     $rounds = if ($MutationRounds) { 'Initial', 'RenamedOldName', 'DeletedOldName', 'RenamedNewName' } else { 'Initial' }
     if ($ReplaceBranch) { $rounds += 'ReplacedBranch' }
+    if ($ReconnectVolume) { $rounds = 'Initial','VolumeAbsent','VolumeReturned' }
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
         $forbiddenPaths = @()
         $expectedBranchHits = 2
+        $location = 'shell:MyComputerFolder'
+        $expectedFolder = $computer
         if ($phase -ne 'Initial') {
             $view.Stop()
             [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,31,'stdio.lab.index-mode')
@@ -163,16 +168,29 @@ try {
                 $forbiddenPaths = @($source, $other, $extraFile, $renamedLink, $stockFile, $unsupportedFile)
                 $expectedBranchHits = if ($ExpectReplacementFallback) { 0 } else { 1 }
             }
+            'VolumeAbsent' {
+                $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+87),'stdio.lab.index-simulate-volume')
+                if ($ret) { throw "Could not simulate an unavailable mount: $ret" }
+                $location = $expectedFolder = $first
+                $expectedPaths = @($source)
+                $forbiddenPaths = @($other, $extraFile)
+                $expectedBranchHits = 0
+            }
+            'VolumeReturned' {
+                $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+88),'stdio.lab.index-simulate-volume')
+                if ($ret) { throw "Could not restore mount observations: $ret" }
+                $expectedPaths = @($source, $other, $stockFile, $extraFile, $unsupportedFile)
+            }
         }
-        $view.Navigate2('shell:MyComputerFolder')
+        $view.Navigate2($location)
         $clock.Restart()
         do {
-            if(!$view.Busy -and $view.Document.Folder.Self.Path -eq $computer){
+            if(!$view.Busy -and $view.Document.Folder.Self.Path -eq $expectedFolder){
                 $box=[Windows.Automation.AutomationElement]::FromHandle($window).FindFirst('Descendants',$condition)
             }
             if(!$box){Start-Sleep -Milliseconds 50}
         } while(!$box -and $clock.ElapsedMilliseconds -lt 12000)
-        if(!$box){throw "This PC search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$computer'."}
+        if(!$box){throw "Search box did not open. Path '$($view.Document.Folder.Self.Path)' expected '$expectedFolder'."}
         $box.SetFocus()
         $searchValue=$box.GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern)
         $query='System.FileName:="{0}"' -f $queryName
@@ -224,9 +242,13 @@ try {
         $secondSkipped -= [long]$counters.secondSkipped
         $branchHits -= [long]$counters.branchHits
         $counters = $stats
-        $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -ne 'Initial') { 0 } else { 1 }
+        $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -notin 'Initial','VolumeReturned') { 0 } else { 1 }
         $volumeFallback = $SecondVolumeRoot -and !$secondHits -and
             $secondAttempts -eq $expectedRootAttempts -and $secondSkipped -gt 0
+        if ($phase -eq 'VolumeAbsent') {
+            $volumeFallback = !$secondHits -and !$secondAttempts -and !$secondSkipped -and
+                $registered.Substring(0, 1) -notin $crawled
+        }
         $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch'
         if ($found.Count -ne $expectedPaths.Count -or
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
@@ -236,7 +258,7 @@ try {
         }
         $fullRefreshes = $null
         $refreshedDirectories = $null
-        if ($SecondVolumeBranches -and $MutationRounds) {
+        if ($SecondVolumeBranches -and ($MutationRounds -or $ReconnectVolume)) {
             $clock.Restart()
             do {
                 $fullRefreshes = [ExplorerProcessProbe]::LabCommandWithPath($window,$owner,$dll,85,$second,'stdio.lab.index-branch-stat')
@@ -245,7 +267,13 @@ try {
                 if (!$available) { Start-Sleep -Milliseconds 20 }
             } while (!$available -and $clock.ElapsedMilliseconds -lt 2000)
             $expectedFull = if ($phase -eq 'ReplacedBranch' -and !$ExpectReplacementFallback) { 2 } else { 1 }
-            if (!$available -or $fullRefreshes -ne $expectedFull -or
+            if ($phase -eq 'VolumeAbsent') {
+                if ($fullRefreshes -ne ([uint32]::MaxValue - 2) -or $refreshedDirectories -ne $fullRefreshes) {
+                    throw 'The absent volume still has a branch snapshot.'
+                }
+                $fullRefreshes = $refreshedDirectories = $null
+            } elseif (!$available -or $fullRefreshes -ne $expectedFull -or
+                ($phase -eq 'VolumeReturned' -and $refreshedDirectories -ne 0) -or
                 ($phase -eq 'RenamedOldName' -and $refreshedDirectories -lt 1) -or
                 ($phase -in 'DeletedOldName','RenamedNewName','ReplacedBranch' -and $refreshedDirectories -lt 2)) {
                 throw ("Unexpected snapshot stats for {0}: full {1}, local {2}." -f $phase, $fullRefreshes, $refreshedDirectories)
@@ -278,7 +306,7 @@ try {
             BusyAtExit=$view.Busy
             FirstScope=$found.Contains($source)
             SecondScope=$found.Contains($other)
-        } | ConvertTo-Json -Compress:$MutationRounds
+        } | ConvertTo-Json -Compress:($MutationRounds -or $ReconnectVolume)
     }
 } finally {
     $restoreError=$null

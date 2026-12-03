@@ -450,8 +450,8 @@ typedef struct {
     WCHAR volume_name[64];
     DIRECTORY_SEARCH *index;
     HRESULT unavailable;
-    LONG unavailable_generation, volume_generation;
-    BOOL use_branches;
+    LONG unavailable_generation;
+    BOOL use_branches, simulate_unmounted;
     volatile LONG hits, attempts, skipped, branch_hits;
 } GREP_SCOPE;
 
@@ -467,6 +467,7 @@ static volatile LONG64 grep_lookup_us;
 static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
 static LONG grep_query_generation;
+static LONG grep_volume_generation;
 
 typedef struct {
     LONG generation;
@@ -511,12 +512,18 @@ static GREP_SCOPE *find_or_add_grep_branch(PCWSTR path)
     return scope;
 }
 
-static BOOL refresh_grep_volume(GREP_SCOPE *scope, LONG generation)
+static void refresh_grep_volumes(LONG generation)
 {
-    if (scope->volume_generation != generation) {
+    if (grep_volume_generation == generation)
+        return;
+    grep_volume_generation = generation;
+    for (size_t slot = 0; slot < grep_scope_count; ++slot) {
+        GREP_SCOPE *scope = &grep_scopes[slot];
         WCHAR name[ARRAYSIZE(scope->volume_name)] = {0};
-        scope->volume_generation = generation;
-        if (!GetVolumeNameForVolumeMountPointW(scope->path, name, ARRAYSIZE(name)))
+        if (!scope->use_branches)
+            continue;
+        if (scope->simulate_unmounted ||
+            !GetVolumeNameForVolumeMountPointW(scope->path, name, ARRAYSIZE(name)))
             name[0] = 0;
         if (wcscmp(scope->volume_name, name)) {
             size_t retained = 0;
@@ -536,7 +543,6 @@ static BOOL refresh_grep_volume(GREP_SCOPE *scope, LONG generation)
             wcscpy_s(scope->volume_name, ARRAYSIZE(scope->volume_name), name);
         }
     }
-    return scope->volume_name[0] != 0;
 }
 
 static UINT_PTR read_grep_branch_stat(ATOM atom, BOOL full)
@@ -545,6 +551,7 @@ static UINT_PTR read_grep_branch_stat(ATOM atom, BOOL full)
     UINT_PTR result = MAXDWORD - 1;
     if (!GlobalGetAtomNameW(atom, path, ARRAYSIZE(path)) || !TryAcquireSRWLockShared(&grep_lock))
         return result;
+    result = MAXDWORD - 2;
     GREP_SCOPE *scope = find_grep_scope(grep_branches, grep_branch_count, path);
     if (scope && scope->index && !wcscmp(scope->path, path)) {
         DIRECTORY_SEARCH_STATS stats;
@@ -598,7 +605,11 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     generation = grep_query_generation;
     memcpy(text, grep_query, sizeof(text));
     ReleaseSRWLockShared(&grep_query_lock);
-    if (generation == ReadAcquire(&grep_generation) && text[0] &&
+    if (generation != ReadAcquire(&grep_generation) || !text[0])
+        goto release_folder;
+    /* A disconnected volume may never reach this enumerator during the query. */
+    refresh_grep_volumes(generation);
+    if (generation == ReadAcquire(&grep_generation) &&
         SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
         SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
         SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
@@ -607,7 +618,7 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         GREP_SEARCH_STATE state = { .generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
         GREP_SCOPE *registered = scope;
-        if (scope->use_branches && !refresh_grep_volume(scope, generation))
+        if (scope->use_branches && !scope->volume_name[0])
             goto release_folder;
         /* In branch mode an unavailable root stays with Shell until the
            mounted volume changes. A child can retry on a new query. */
@@ -965,6 +976,20 @@ static DWORD enable_search_branches(size_t slot)
     GREP_SCOPE *scope = &grep_scopes[slot];
     if (wcslen(scope->path) == 3 && !ReadAcquire(&grep_enabled)) {
         scope->use_branches = TRUE;
+        result = ERROR_SUCCESS;
+    }
+    ReleaseSRWLockExclusive(&grep_lock);
+    return result;
+}
+
+static DWORD simulate_search_volume(size_t slot, BOOL unmounted)
+{
+    DWORD result = ERROR_NOT_SUPPORTED;
+    if (!TryAcquireSRWLockExclusive(&grep_lock))
+        return ERROR_BUSY;
+    GREP_SCOPE *scope = &grep_scopes[slot];
+    if (scope->use_branches) {
+        scope->simulate_unmounted = unmounted;
         result = ERROR_SUCCESS;
     }
     ReleaseSRWLockExclusive(&grep_lock);
@@ -1682,6 +1707,11 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        (LOWORD(message->lParam) == 85 || LOWORD(message->lParam) == 86)) {
                 UINT_PTR result = read_grep_branch_stat(HIWORD(message->lParam), LOWORD(message->lParam) == 85);
                 SetPropW(message->hwnd, L"stdio.lab.index-branch-stat", (HANDLE)(result + 1));
+            } else if (message->hwnd == search_window &&
+                       (LOWORD(message->lParam) == 87 || LOWORD(message->lParam) == 88) &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                DWORD result = simulate_search_volume(HIWORD(message->lParam), LOWORD(message->lParam) == 87);
+                SetPropW(message->hwnd, L"stdio.lab.index-simulate-volume", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {
