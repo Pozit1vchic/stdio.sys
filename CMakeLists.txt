@@ -24,6 +24,7 @@ target_link_libraries(stdio_extension PRIVATE shell32 shlwapi ole32 uuid advapi3
 add_executable(stdioctl src/ctl.c src/bench.c)
 target_link_libraries(stdioctl PRIVATE engine fltlib psapi bcrypt)
 install(TARGETS stdio stdio_extension stdioctl RUNTIME DESTINATION . LIBRARY DESTINATION .)
+install(FILES README.md packaging/install.ps1 DESTINATION .)
 
 include(CTest)
 option(STDIO_SHELL_LAB "Build the isolated Shell properties experiment" OFF)
