@@ -238,65 +238,192 @@ HRESULT WINAPI DllCanUnloadNow(void)
     return InterlockedCompareExchange(&objects, 0, 0) ? S_FALSE : S_OK;
 }
 
-static LSTATUS set_string(const wchar_t *key, const wchar_t *name, const wchar_t *data)
+typedef struct {
+    wchar_t id[40], clsid[128], server[160], verb[128];
+    PCWSTR label;
+    BOOL has_server, has_verb, added_class, added_verb;
+} COMMAND_REGISTRATION;
+
+static void command_keys(COMMAND_REGISTRATION *command, BOOL remove)
+{
+    StringFromGUID2(remove ? &delete_clsid : &size_clsid, command->id, ARRAYSIZE(command->id));
+    swprintf_s(command->clsid, ARRAYSIZE(command->clsid), L"Software\\Classes\\CLSID\\%ls", command->id);
+    swprintf_s(command->server, ARRAYSIZE(command->server), L"%ls\\InprocServer32", command->clsid);
+    swprintf_s(command->verb, ARRAYSIZE(command->verb), L"Software\\Classes\\Directory\\shell\\stdio.sys.%ls",
+               remove ? L"delete" : L"size");
+    command->label = title(remove);
+}
+
+static BOOL missing_key(LSTATUS status)
+{
+    return status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND;
+}
+
+static BOOL matches_string(HKEY key, PCWSTR subkey, PCWSTR name, PCWSTR expected)
+{
+    wchar_t value[32768];
+    DWORD bytes = (DWORD)((wcslen(expected) + 1) * sizeof(*value));
+    return RegGetValueW(key, subkey, name, RRF_RT_REG_SZ, NULL, value, &bytes) == ERROR_SUCCESS &&
+           CompareStringOrdinal(value, -1, expected, -1, TRUE) == CSTR_EQUAL;
+}
+
+static LSTATUS inspect_command(COMMAND_REGISTRATION *command, PCWSTR path, BOOL install)
+{
+    HKEY key;
+    DWORD bytes = 0;
+    LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, command->clsid, 0, KEY_QUERY_VALUE, &key);
+    if (!status) {
+        RegCloseKey(key);
+        status = RegGetValueW(HKEY_CURRENT_USER, command->server, NULL, RRF_RT_ANY, NULL, NULL, &bytes);
+        if (status && !missing_key(status))
+            return status;
+        if (!status && matches_string(HKEY_CURRENT_USER, command->server, NULL, path))
+            command->has_server = TRUE;
+        else if (!missing_key(status) || install)
+            return ERROR_ALREADY_EXISTS;
+    } else if (!missing_key(status)) {
+        return status;
+    }
+    status = RegOpenKeyExW(HKEY_CURRENT_USER, command->verb, 0, KEY_QUERY_VALUE, &key);
+    if (!status) {
+        status = RegGetValueW(key, NULL, L"ExplorerCommandHandler", RRF_RT_ANY, NULL, NULL, &bytes);
+        BOOL owned = command->has_server && matches_string(key, NULL, L"ExplorerCommandHandler", command->id);
+        RegCloseKey(key);
+        if (status && !missing_key(status))
+            return status;
+        if (owned)
+            command->has_verb = TRUE;
+        else if (!missing_key(status) || install)
+            return ERROR_ALREADY_EXISTS;
+    } else if (!missing_key(status)) {
+        return status;
+    }
+    return ERROR_SUCCESS;
+}
+
+static LSTATUS create_key(PCWSTR path, BOOL *added)
+{
+    HKEY key;
+    DWORD disposition;
+    LSTATUS status = RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, NULL, 0, KEY_SET_VALUE, NULL,
+                                   &key, &disposition);
+    if (status)
+        return status;
+    RegCloseKey(key);
+    *added = disposition == REG_CREATED_NEW_KEY;
+    return *added ? ERROR_SUCCESS : ERROR_ALREADY_EXISTS;
+}
+
+static LSTATUS set_string(PCWSTR key, PCWSTR name, PCWSTR data)
 {
     return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, data,
                            (DWORD)((wcslen(data) + 1) * sizeof(*data)));
 }
 
-static LSTATUS unregister_command(BOOL remove)
+static LSTATUS register_command(COMMAND_REGISTRATION *command, PCWSTR path)
 {
-    wchar_t id[40], key[160];
-    LSTATUS verb, com;
-    StringFromGUID2(remove ? &delete_clsid : &size_clsid, id, ARRAYSIZE(id));
-    swprintf_s(key, ARRAYSIZE(key), L"Software\\Classes\\Directory\\shell\\stdio.sys.%ls",
-               remove ? L"delete" : L"size");
-    verb = RegDeleteTreeW(HKEY_CURRENT_USER, key);
-    swprintf_s(key, ARRAYSIZE(key), L"Software\\Classes\\CLSID\\%ls", id);
-    com = RegDeleteTreeW(HKEY_CURRENT_USER, key);
-    if (verb != ERROR_SUCCESS && verb != ERROR_FILE_NOT_FOUND && verb != ERROR_PATH_NOT_FOUND)
-        return verb;
-    return com == ERROR_FILE_NOT_FOUND || com == ERROR_PATH_NOT_FOUND ? ERROR_SUCCESS : com;
-}
-
-static LSTATUS register_command(BOOL remove, const wchar_t *path)
-{
-    wchar_t id[40], key[160];
-    LSTATUS status;
-    StringFromGUID2(remove ? &delete_clsid : &size_clsid, id, ARRAYSIZE(id));
-    swprintf_s(key, ARRAYSIZE(key), L"Software\\Classes\\CLSID\\%ls\\InprocServer32", id);
-    status = set_string(key, NULL, path);
-    if (!status)
-        status = set_string(key, L"ThreadingModel", L"Apartment");
-    swprintf_s(key, ARRAYSIZE(key), L"Software\\Classes\\Directory\\shell\\stdio.sys.%ls",
-               remove ? L"delete" : L"size");
-    if (!status)
-        status = set_string(key, L"MUIVerb", title(remove));
-    if (!status)
-        status = set_string(key, L"ExplorerCommandHandler", id);
+    LSTATUS status = ERROR_SUCCESS;
+    if (!command->has_server) {
+        status = create_key(command->clsid, &command->added_class);
+        if (!status)
+            status = set_string(command->server, NULL, path);
+        if (!status)
+            status = set_string(command->server, L"ThreadingModel", L"Apartment");
+    }
+    if (!status && !command->has_verb) {
+        status = create_key(command->verb, &command->added_verb);
+        if (!status)
+            status = set_string(command->verb, L"MUIVerb", command->label);
+        if (!status)
+            status = set_string(command->verb, L"ExplorerCommandHandler", command->id);
+    }
     return status;
 }
 
-HRESULT WINAPI DllUnregisterServer(void)
+static LSTATUS remove_values(PCWSTR path, PCWSTR first_name, PCWSTR first_value,
+                            PCWSTR second_name, PCWSTR second_value)
 {
-    LSTATUS size = unregister_command(FALSE), remove = unregister_command(TRUE);
+    HKEY key;
+    DWORD subkeys, values;
+    LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, path, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+    BOOL empty = FALSE;
+    if (status)
+        return missing_key(status) ? ERROR_SUCCESS : status;
+    if (first_value && matches_string(key, NULL, first_name, first_value))
+        status = RegDeleteValueW(key, first_name);
+    if (!status && second_value && matches_string(key, NULL, second_name, second_value))
+        status = RegDeleteValueW(key, second_name);
+    if (!status) {
+        status = RegQueryInfoKeyW(key, NULL, NULL, NULL, &subkeys, NULL, NULL, &values, NULL, NULL, NULL, NULL);
+        empty = !status && !subkeys && !values;
+    }
+    RegCloseKey(key);
+    if (empty)
+        status = RegDeleteKeyW(HKEY_CURRENT_USER, path);
+    return missing_key(status) ? ERROR_SUCCESS : status;
+}
+
+static LSTATUS unregister_command(const COMMAND_REGISTRATION *command, PCWSTR path, BOOL rollback)
+{
+    LSTATUS status = ERROR_SUCCESS;
+    if (rollback ? command->added_verb : command->has_verb)
+        status = remove_values(command->verb, L"ExplorerCommandHandler", command->id, L"MUIVerb", command->label);
+    if (!status && (rollback ? command->added_class : command->has_server)) {
+        status = remove_values(command->server, L"ThreadingModel", L"Apartment", NULL, path);
+        if (!status)
+            status = remove_values(command->clsid, NULL, NULL, NULL, NULL);
+    }
+    return status;
+}
+
+static HRESULT configure_registration_locked(BOOL install)
+{
+    wchar_t path[32768];
+    DWORD length = GetModuleFileNameW(module, path, ARRAYSIZE(path));
+    COMMAND_REGISTRATION commands[2] = {0};
+    LSTATUS status = ERROR_SUCCESS;
+    if (!length || length >= ARRAYSIZE(path))
+        return HRESULT_FROM_WIN32(length ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
+    for (size_t i = 0; i < ARRAYSIZE(commands); ++i) {
+        command_keys(&commands[i], i != 0);
+        status = inspect_command(&commands[i], path, install);
+        if (status)
+            return HRESULT_FROM_WIN32(status);
+    }
+    for (size_t i = 0; i < ARRAYSIZE(commands) && !status; ++i)
+        status = install ? register_command(&commands[i], path) : unregister_command(&commands[i], path, FALSE);
+    if (install && status) {
+        for (size_t i = 0; i < ARRAYSIZE(commands); ++i)
+            unregister_command(&commands[i], path, TRUE);
+    }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-    return HRESULT_FROM_WIN32(size ? size : remove);
+    return HRESULT_FROM_WIN32(status);
+}
+
+static HRESULT configure_registration(BOOL install)
+{
+    HANDLE mutex = CreateMutexExW(NULL, L"Global\\Pozit1vchic.stdio.registration", 0,
+                                 SYNCHRONIZE | MUTEX_MODIFY_STATE);
+    if (!mutex)
+        return HRESULT_FROM_WIN32(GetLastError());
+    DWORD wait = WaitForSingleObject(mutex, 5000);
+    HRESULT hr;
+    if (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED) {
+        hr = configure_registration_locked(install);
+        ReleaseMutex(mutex);
+    } else {
+        hr = HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_BUSY : GetLastError());
+    }
+    CloseHandle(mutex);
+    return hr;
 }
 
 HRESULT WINAPI DllRegisterServer(void)
 {
-    wchar_t path[32768];
-    DWORD length = GetModuleFileNameW(module, path, ARRAYSIZE(path));
-    LSTATUS status;
-    if (!length || length >= ARRAYSIZE(path))
-        return HRESULT_FROM_WIN32(length ? ERROR_FILENAME_EXCED_RANGE : GetLastError());
-    status = register_command(FALSE, path);
-    if (!status)
-        status = register_command(TRUE, path);
-    if (status)
-        DllUnregisterServer();
-    else
-        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, NULL, NULL);
-    return HRESULT_FROM_WIN32(status);
+    return configure_registration(TRUE);
+}
+
+HRESULT WINAPI DllUnregisterServer(void)
+{
+    return configure_registration(FALSE);
 }
