@@ -943,12 +943,52 @@ static DWORD write_search_operands(BYTE *notify, BYTE *timer, int32_t notify_ope
 
 static DWORD remove_search_timer(void);
 
+/* The compatibility regression builds an isolated DLL with a different value. */
+#ifndef STDIO_SEARCH_TIMER_BUILD
+#define STDIO_SEARCH_TIMER_BUILD 28000
+#endif
+
+static DWORD check_search_timer_host(HMODULE shell)
+{
+    typedef LONG (WINAPI *QUERY_VERSION)(OSVERSIONINFOW *);
+    wchar_t path[MAX_PATH], expected[MAX_PATH];
+    OSVERSIONINFOW version = { .dwOSVersionInfoSize = sizeof(version) };
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY policy;
+    USHORT process_machine, native_machine;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    QUERY_VERSION query_version = ntdll ? (QUERY_VERSION)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
+    UINT length = GetSystemWindowsDirectoryW(expected, ARRAYSIZE(expected));
+    DWORD image_length = GetModuleFileNameW(NULL, path, ARRAYSIZE(path));
+
+    if (!length || length >= ARRAYSIZE(expected) ||
+        wcscat_s(expected, ARRAYSIZE(expected), L"\\explorer.exe") ||
+        !image_length || image_length >= ARRAYSIZE(path) || _wcsicmp(path, expected))
+        return ERROR_NOT_SUPPORTED;
+    if (!IsWow64Process2(GetCurrentProcess(), &process_machine, &native_machine) ||
+        process_machine != IMAGE_FILE_MACHINE_UNKNOWN || native_machine != IMAGE_FILE_MACHINE_AMD64)
+        return ERROR_NOT_SUPPORTED;
+    if (!query_version || query_version(&version) < 0 ||
+        version.dwMajorVersion != 10 || version.dwMinorVersion != 0 ||
+        version.dwBuildNumber != STDIO_SEARCH_TIMER_BUILD)
+        return ERROR_REVISION_MISMATCH;
+    if (!GetProcessMitigationPolicy(GetCurrentProcess(), ProcessDynamicCodePolicy, &policy, sizeof(policy)) ||
+        policy.ProhibitDynamicCode)
+        return ERROR_NOT_SUPPORTED;
+    if (!shell)
+        return ERROR_REVISION_MISMATCH;
+    length = GetSystemDirectoryW(expected, ARRAYSIZE(expected));
+    image_length = GetModuleFileNameW(shell, path, ARRAYSIZE(path));
+    if (!length || length >= ARRAYSIZE(expected) ||
+        wcscat_s(expected, ARRAYSIZE(expected), L"\\shell32.dll") ||
+        !image_length || image_length >= ARRAYSIZE(path) || _wcsicmp(path, expected) ||
+        !expected_image(shell))
+        return ERROR_REVISION_MISMATCH;
+    return ERROR_SUCCESS;
+}
+
 static DWORD install_search_timer(HWND window)
 {
     static const BYTE indirect_jump[] = {0xFF, 0x25, 0, 0, 0, 0};
-    wchar_t process[MAX_PATH];
-    const wchar_t *name;
-    DWORD length = GetModuleFileNameW(NULL, process, ARRAYSIZE(process));
     BYTE *shell = (BYTE *)GetModuleHandleW(L"shell32.dll"), *notify, *timer, *stub;
     DWORD ignore, error;
     HMODULE pinned;
@@ -959,11 +999,9 @@ static DWORD install_search_timer(HWND window)
     int32_t relative;
     if (search_window && (search_window != window || search_thread != GetCurrentThreadId()))
         return ERROR_ALREADY_EXISTS;
-    if (!length || length >= ARRAYSIZE(process) ||
-        !(name = wcsrchr(process, L'\\')) || _wcsicmp(name + 1, L"explorer.exe"))
-        return ERROR_NOT_SUPPORTED;
-    if (!shell || !expected_image((HMODULE)shell))
-        return ERROR_REVISION_MISMATCH;
+    error = check_search_timer_host((HMODULE)shell);
+    if (error)
+        return error;
     notify = shell + SEARCH_NOTIFY_CALL;
     timer = shell + SEARCH_TIMER_CALL;
     original_timer = *(SEARCH_TIMER *)(shell + SEARCH_TIMER_SLOT);

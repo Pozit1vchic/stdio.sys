@@ -9,6 +9,7 @@ param(
     [switch]$CheckSearchFallback,
     [switch]$CheckSearchReactivation,
     [switch]$CheckSearchProcessExit,
+    [switch]$CheckSearchCompatibilityFallback,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
     [switch]$CompareFastClosure,
@@ -56,6 +57,10 @@ if ($CheckSearchReactivation -and (!$LabSearchDll -or $CheckSearchFallback -or $
 }
 if ($CheckSearchProcessExit -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex)) {
     throw 'Process-exit testing requires the search-timer experiment without the index.'
+}
+if ($CheckSearchCompatibilityFallback -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex -or
+    $CheckSearchReactivation -or $CheckSearchProcessExit -or $CompareShortTimer)) {
+    throw 'Compatibility fallback requires an isolated search-timer DLL built for an unsupported Windows build.'
 }
 if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $CheckSearchFallback)) {
     throw 'Short timer measurements require the active exact search lab.'
@@ -367,8 +372,16 @@ try {
         $originalNotify = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5))
         $originalTimer = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7))
         $install = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 15, 'stdio.lab.search-install')
-        if ($install) { throw "The search timer experiment refused to install, Win32 error $install." }
-        $labReady = $true
+        $labReady = $install -eq 0
+        if ($CheckSearchCompatibilityFallback) {
+            if ($install -ne 1306) { throw "Expected ERROR_REVISION_MISMATCH, received $install." }
+            if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5)) -ne $originalNotify -or
+                [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7)) -ne $originalTimer) {
+                throw 'An unsupported build changed the native search calls.'
+            }
+        } elseif ($install) {
+            throw "The search timer experiment refused to install, Win32 error $install."
+        }
     }
     $patcher = $explorer.Modules | Where-Object ModuleName -eq ExplorerPatcher.amd64.dll
     $directoryCount = $FileCount
@@ -376,7 +389,7 @@ try {
     for ($i = 0; $i -lt $FileCount; $i++) {
         [IO.File]::WriteAllBytes((Join-Path $target ('fixture-{0:d5}.bin' -f $i)), $data)
     }
-    if ($labReady -and !$CheckSearchFallback) {
+    if (($labReady -and !$CheckSearchFallback) -or $CheckSearchCompatibilityFallback) {
         $extraPaths = @(
             (Join-Path $target $unicodeName)
             (Join-Path $target ($originalName + '.bak'))
@@ -479,6 +492,10 @@ try {
         }
         $searchText = $locationNeedle = 'fixture-00000'
         $expectedItem = $firstItem
+        if ($CheckSearchCompatibilityFallback) {
+            $locationNeedle = $originalName
+            $searchText = 'System.FileName:="{0}"' -f $originalName
+        }
         if ($labReady) {
             $pair = [int][Math]::Floor(($round - 1) / 2)
             $locationNeedle = if ($pair % 2) { $unicodeName } else { $originalName }
