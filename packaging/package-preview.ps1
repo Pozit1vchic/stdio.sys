@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $output = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
-$archive = Join-Path $output 'stdio-1.0.0-preview.3-windows-x64.zip'
+$archive = Join-Path $output 'stdio-1.0.0-preview.4-windows-x64.zip'
 $archiveHash = $archive + '.sha256'
 if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $archiveHash)) {
     throw "Preview output already exists: $archive"

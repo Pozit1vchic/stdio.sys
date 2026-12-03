@@ -14,6 +14,17 @@ $expectedFiles = @('CHANGELOG.md','README.md','SHA256SUMS.txt','install.ps1','st
 $foreign = Join-Path $destination 'preview-test-user-file.txt'
 $ownedInstall = $false
 
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PreviewPackageTest {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    public static extern IntPtr LoadLibraryW(string path);
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+'@
+
 function Invoke-Installer([string]$Script, [bool]$ExpectSuccess, [string[]]$Arguments = @()) {
     $previous = $ErrorActionPreference
     try {
@@ -21,6 +32,14 @@ function Invoke-Installer([string]$Script, [bool]$ExpectSuccess, [string[]]$Argu
         & powershell.exe -NoProfile -File $Script @Arguments 2>&1 | ForEach-Object { Write-Output $_ }
         if (($LASTEXITCODE -eq 0) -ne $ExpectSuccess) { throw "Unexpected installer exit: $LASTEXITCODE" }
     } finally { $ErrorActionPreference = $previous }
+}
+
+function Assert-InstallationIntact {
+    foreach ($name in $expectedFiles + '.stdio-package.json') {
+        if (!(Test-Path -LiteralPath (Join-Path $destination $name) -PathType Leaf)) {
+            throw "A blocked uninstall removed a file: $name"
+        }
+    }
 }
 
 try {
@@ -44,6 +63,18 @@ try {
     $installedScript = Join-Path $destination 'install.ps1'
     $installedReadme = Join-Path $destination 'README.md'
     [IO.File]::WriteAllText($foreign,'preserve')
+    $locked = [IO.File]::Open((Join-Path $destination 'stdioctl.exe'),
+        [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        Invoke-Installer $installedScript $false @('-Uninstall')
+        Assert-InstallationIntact
+    } finally { $locked.Dispose() }
+    $module = [PreviewPackageTest]::LoadLibraryW((Join-Path $destination 'stdio.dll'))
+    if ($module -eq [IntPtr]::Zero) { throw 'The test could not load the installed Explorer extension.' }
+    try {
+        Invoke-Installer $installedScript $false @('-Uninstall')
+        Assert-InstallationIntact
+    } finally { [void][PreviewPackageTest]::FreeLibrary($module) }
     [IO.File]::WriteAllText($installedReadme,'user replacement')
     Invoke-Installer $installedScript $false @('-Uninstall')
     if ([IO.File]::ReadAllText($installedReadme) -ne 'user replacement' -or
