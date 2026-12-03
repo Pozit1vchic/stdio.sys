@@ -478,6 +478,13 @@ static volatile LONG grep_enabled, grep_hits, grep_status;
 static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
 static volatile LONG grep_observe_roots, grep_observed_roots;
 static volatile LONG64 grep_root_start, grep_root_ticks[26];
+static SRWLOCK grep_roots_lock = SRWLOCK_INIT;
+static struct {
+    const void *query;
+    DWORD thread;
+    LONG folders_before;
+} grep_root_route[26];
+static LONG grep_folder_calls;
 static volatile LONG64 grep_lookup_us;
 static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
@@ -618,6 +625,36 @@ static UINT_PTR read_grep_branch_stat(ATOM atom, BOOL full)
     return result;
 }
 
+static BOOL get_grep_folder_path(IShellFolder *folder, PIDLIST_ABSOLUTE *id, PWSTR *path)
+{
+    IPersistFolder2 *persist;
+    if (FAILED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)))
+        return FALSE;
+    HRESULT hr = IPersistFolder2_GetCurFolder(persist, id);
+    IPersistFolder2_Release(persist);
+    return SUCCEEDED(hr) && *id && SUCCEEDED(SHGetNameFromIDList(*id, SIGDN_FILESYSPATH, path));
+}
+
+static void observe_grep_root(const void *query, PCWSTR path, LONG folders_before)
+{
+    if (wcslen(path) != 3 || path[1] != L':' || path[2] != L'\\')
+        return;
+    int letter = drive_letter_index(path[0]);
+    if (letter < 0 || ReadAcquire64(&grep_root_ticks[letter]))
+        return;
+    AcquireSRWLockExclusive(&grep_roots_lock);
+    LARGE_INTEGER now;
+    if (ReadAcquire(&grep_observe_roots) && !ReadAcquire64(&grep_root_ticks[letter]) &&
+        QueryPerformanceCounter(&now)) {
+        grep_root_route[letter].query = query;
+        grep_root_route[letter].thread = GetCurrentThreadId();
+        grep_root_route[letter].folders_before = folders_before;
+        InterlockedExchange64(&grep_root_ticks[letter], now.QuadPart);
+        InterlockedOr(&grep_observed_roots, 1L << letter);
+    }
+    ReleaseSRWLockExclusive(&grep_roots_lock);
+}
+
 static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
 {
     BOOL measure = ReadAcquire(&search_measure_startup);
@@ -631,34 +668,20 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     ICondition *condition = *(ICondition **)((BYTE *)query + GREP_CONDITION_OFFSET);
     PIDLIST_ABSOLUTE root = NULL;
     PWSTR path = NULL;
-    IPersistFolder2 *persist = NULL;
     GREP_SCOPE *scope;
     WCHAR text[ARRAYSIZE(grep_query)];
     LONG generation;
-    if (SUCCEEDED(hr) && ReadAcquire(&grep_observe_roots)) {
-        IPersistFolder2 *observer = NULL;
-        PIDLIST_ABSOLUTE folder_id = NULL;
-        PWSTR location = NULL;
-        if (SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&observer)) &&
-            SUCCEEDED(IPersistFolder2_GetCurFolder(observer, &folder_id)) && folder_id &&
-            SUCCEEDED(SHGetNameFromIDList(folder_id, SIGDN_FILESYSPATH, &location)) &&
-            wcslen(location) == 3 && location[1] == L':' && location[2] == L'\\') {
-            int letter = drive_letter_index(location[0]);
-            if (letter >= 0) {
-                LARGE_INTEGER now;
-                if (!ReadAcquire64(&grep_root_ticks[letter]) && QueryPerformanceCounter(&now))
-                    InterlockedCompareExchange64(&grep_root_ticks[letter], now.QuadPart, 0);
-                InterlockedOr(&grep_observed_roots, 1L << letter);
-            }
-        }
-        CoTaskMemFree(location);
-        CoTaskMemFree(folder_id);
-        if (observer)
-            IPersistFolder2_Release(observer);
+    BOOL resolved = FALSE;
+    BOOL observed = SUCCEEDED(hr) && ReadAcquire(&grep_observe_roots);
+    if (observed) {
+        LONG before = InterlockedIncrement(&grep_folder_calls) - 1;
+        resolved = get_grep_folder_path(folder, &root, &path);
+        if (resolved)
+            observe_grep_root(query, path, before);
     }
     if (FAILED(hr) || !*stock || !condition || !ReadAcquire(&grep_enabled) ||
         !TryAcquireSRWLockExclusive(&grep_lock))
-        return hr;
+        goto free_folder;
     AcquireSRWLockShared(&grep_query_lock);
     generation = grep_query_generation;
     memcpy(text, grep_query, sizeof(text));
@@ -668,9 +691,7 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
     /* A disconnected volume may never reach this enumerator during the query. */
     refresh_grep_volumes(generation);
     if (generation == ReadAcquire(&grep_generation) &&
-        SUCCEEDED(IShellFolder_QueryInterface(folder, &IID_IPersistFolder2, (void **)&persist)) &&
-        SUCCEEDED(IPersistFolder2_GetCurFolder(persist, &root)) && root &&
-        SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
+        (observed ? resolved : get_grep_folder_path(folder, &root, &path)) &&
         (scope = find_grep_scope(grep_scopes, grep_scope_count, path))) {
         LARGE_INTEGER start, end;
         GREP_SEARCH_STATE state = { .epoch.generation = generation };
@@ -744,11 +765,10 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         InterlockedExchange(&grep_status, result);
     }
 release_folder:
-    if (persist)
-        IPersistFolder2_Release(persist);
+    ReleaseSRWLockExclusive(&grep_lock);
+free_folder:
     CoTaskMemFree(path);
     CoTaskMemFree(root);
-    ReleaseSRWLockExclusive(&grep_lock);
     return hr;
 }
 
@@ -1766,13 +1786,17 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
             } else if (message->hwnd == search_window && grep_enum_call && message->lParam == 77) {
                 LARGE_INTEGER now = {0};
+                AcquireSRWLockExclusive(&grep_roots_lock);
                 InterlockedExchange(&grep_observe_roots, FALSE);
                 for (size_t i = 0; i < ARRAYSIZE(grep_root_ticks); ++i)
                     InterlockedExchange64(&grep_root_ticks[i], 0);
+                ZeroMemory(grep_root_route, sizeof(grep_root_route));
+                InterlockedExchange(&grep_folder_calls, 0);
                 QueryPerformanceCounter(&now);
                 InterlockedExchange64(&grep_root_start, now.QuadPart);
                 InterlockedExchange(&grep_observed_roots, 0);
                 InterlockedExchange(&grep_observe_roots, TRUE);
+                ReleaseSRWLockExclusive(&grep_roots_lock);
                 SetPropW(message->hwnd, L"stdio.lab.index-observe-roots", (HANDLE)(UINT_PTR)1);
             } else if (message->hwnd == search_window && message->lParam == 78) {
                 SetPropW(message->hwnd, L"stdio.lab.index-roots",
@@ -1829,6 +1853,23 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 UINT_PTR result = start && tick >= start ?
                     (UINT_PTR)((tick - start) * 1000000 / grep_frequency.QuadPart) + 1 : 0;
                 SetPropW(message->hwnd, L"stdio.lab.index-root-first-us", (HANDLE)(result + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) >= 93 &&
+                       LOWORD(message->lParam) <= 95 && HIWORD(message->lParam) < ARRAYSIZE(grep_root_route)) {
+                size_t letter = HIWORD(message->lParam);
+                UINT_PTR result = 0;
+                AcquireSRWLockShared(&grep_roots_lock);
+                if (LOWORD(message->lParam) == 93)
+                    result = grep_root_route[letter].thread;
+                else if (LOWORD(message->lParam) == 94)
+                    result = (UINT_PTR)grep_root_route[letter].folders_before;
+                else if (grep_root_route[letter].query) {
+                    size_t first = 0;
+                    while (grep_root_route[first].query != grep_root_route[letter].query)
+                        ++first;
+                    result = first + 1;
+                }
+                ReleaseSRWLockShared(&grep_roots_lock);
+                SetPropW(message->hwnd, L"stdio.lab.index-root-route", (HANDLE)(result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {

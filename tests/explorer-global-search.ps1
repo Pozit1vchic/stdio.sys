@@ -297,13 +297,20 @@ try {
         $proc.Refresh()
         $cpu=$proc.TotalProcessorTime.TotalMilliseconds-$cpuBefore
         $arrival = $null
+        $routes = $null
         if ($MeasureVolumeArrival) {
             $arrival = @{}
+            $routes = @{}
             foreach ($letter in $crawled) {
                 $slot = [int][char]$letter - [int][char]'A'
                 $tick = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536*$slot+92),'stdio.lab.index-root-first-us')
                 if (!$tick) { throw "No timestamp for observed drive $letter." }
                 $arrival[$letter] = ($tick - 1) / 1000.0
+                $thread = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536*$slot+93),'stdio.lab.index-root-route')
+                $folders = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536*$slot+94),'stdio.lab.index-root-route')
+                $group = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536*$slot+95),'stdio.lab.index-root-route')
+                if (!$thread -or !$group) { throw "No enumeration route for observed drive $letter." }
+                $routes[$letter] = @{Thread=$thread; EarlierFolderCalls=$folders; QueryGroup=[string][char](64+$group)}
             }
         }
         $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
@@ -383,6 +390,7 @@ try {
             FallbackRootRetained=$retainedRoot
             CrawledDriveRoots=$crawled
             FirstObservedRootMs=$arrival
+            RootEnumerationRoute=$routes
             FirstScopeHits=$firstHits
             SecondScopeHits=$secondHits
             SecondScopeAttempts=$secondAttempts
