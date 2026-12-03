@@ -6,13 +6,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $build = (Resolve-Path -LiteralPath $BuildDirectory).ProviderPath
 $output = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
-$archive = Join-Path $output 'stdio-1.0.0-preview.1-windows-x64.zip'
+$archive = Join-Path $output 'stdio-1.0.0-preview.2-windows-x64.zip'
 $archiveHash = $archive + '.sha256'
 if ((Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $archiveHash)) {
     throw "Preview output already exists: $archive"
 }
 
-$payload = @('stdio.exe', 'stdio.dll', 'stdioctl.exe', 'install.ps1', 'README.md')
+$payload = @('stdio.exe', 'stdio.dll', 'stdioctl.exe', 'install.ps1', 'README.md', 'CHANGELOG.md')
 $checksum = 'SHA256SUMS.txt'
 $stage = Join-Path $output ('.stdio-package-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($stage)
