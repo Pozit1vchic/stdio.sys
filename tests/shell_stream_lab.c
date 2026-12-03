@@ -7,6 +7,8 @@
 #include "directory_search.h"
 #include <shlobj.h>
 #include <bcrypt.h>
+#include <commctrl.h>
+#include <dbt.h>
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
@@ -253,9 +255,21 @@ static UINT_PTR search_timer_id;
 static LONGLONG search_timer_retrieved_tick;
 
 typedef struct {
+    LONG generation;
+    const volatile LONG *volume;
+    LONG version;
+} GREP_EPOCH;
+
+static BOOL grep_epoch_current(const GREP_EPOCH *epoch)
+{
+    return epoch->generation == ReadAcquire(&grep_generation) &&
+           (!epoch->volume || epoch->version == ReadAcquire(epoch->volume));
+}
+
+typedef struct {
     IEnumIDList iface;
     LONG refs;
-    LONG generation;
+    GREP_EPOCH epoch;
     UINT count, position;
     PITEMID_CHILD *ids;
 } INDEXED_ENUM;
@@ -295,7 +309,7 @@ static HRESULT WINAPI indexed_next(IEnumIDList *enumerator, ULONG count, PITEMID
         return E_POINTER;
     if (fetched)
         *fetched = 0;
-    if (list->generation != ReadAcquire(&grep_generation))
+    if (!grep_epoch_current(&list->epoch))
         return S_FALSE;
     for (ULONG i = 0; i < available; ++i) {
         out[i] = ILClone(list->ids[list->position + i]);
@@ -305,7 +319,7 @@ static HRESULT WINAPI indexed_next(IEnumIDList *enumerator, ULONG count, PITEMID
             return E_OUTOFMEMORY;
         }
     }
-    if (list->generation != ReadAcquire(&grep_generation)) {
+    if (!grep_epoch_current(&list->epoch)) {
         for (ULONG i = 0; i < available; ++i)
             CoTaskMemFree(out[i]);
         return S_FALSE;
@@ -315,7 +329,7 @@ static HRESULT WINAPI indexed_next(IEnumIDList *enumerator, ULONG count, PITEMID
         *fetched = available;
     if (available && !ReadAcquire64(&grep_first_next)) {
         LARGE_INTEGER now;
-        if (QueryPerformanceCounter(&now) && list->generation == ReadAcquire(&grep_generation))
+        if (QueryPerformanceCounter(&now) && grep_epoch_current(&list->epoch))
             InterlockedCompareExchange64(&grep_first_next, now.QuadPart, 0);
     }
     return available == count ? S_OK : S_FALSE;
@@ -370,7 +384,7 @@ static HRESULT WINAPI indexed_clone(IEnumIDList *enumerator, IEnumIDList **out)
         }
     }
     copy->position = list->position;
-    copy->generation = list->generation;
+    copy->epoch = list->epoch;
     *out = &copy->iface;
     return S_OK;
 }
@@ -450,7 +464,7 @@ typedef struct {
     WCHAR volume_name[64];
     DIRECTORY_SEARCH *index;
     HRESULT unavailable;
-    LONG unavailable_generation;
+    LONG unavailable_generation, volume_version;
     BOOL use_branches, simulate_unmounted;
     volatile LONG hits, attempts, skipped, branch_hits;
 } GREP_SCOPE;
@@ -468,9 +482,11 @@ static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
 static LONG grep_query_generation;
 static LONG grep_volume_generation;
+static LONG grep_checked_topology;
+static volatile LONG grep_volume_letters, grep_topology, grep_volume_versions[26];
 
 typedef struct {
-    LONG generation;
+    GREP_EPOCH epoch;
     unsigned probes;
 } GREP_SEARCH_STATE;
 
@@ -480,11 +496,11 @@ static BOOL grep_cancelled(void *context)
     if (++state->probes == 3 && InterlockedExchange(&grep_pause_request, FALSE)) {
         ULONGLONG deadline = GetTickCount64() + 1500;
         InterlockedExchange(&grep_pause_started, TRUE);
-        while (state->generation == ReadAcquire(&grep_generation) && ReadAcquire(&grep_enabled) &&
+        while (grep_epoch_current(&state->epoch) && ReadAcquire(&grep_enabled) &&
                GetTickCount64() < deadline)
             Sleep(1);
     }
-    return state->generation != ReadAcquire(&grep_generation) || !ReadAcquire(&grep_enabled);
+    return !grep_epoch_current(&state->epoch) || !ReadAcquire(&grep_enabled);
 }
 
 static GREP_SCOPE *find_grep_scope(GREP_SCOPE *scopes, size_t count, PCWSTR path)
@@ -512,20 +528,58 @@ static GREP_SCOPE *find_or_add_grep_branch(PCWSTR path)
     return scope;
 }
 
+static int drive_letter_index(WCHAR letter)
+{
+    if (letter >= L'a' && letter <= L'z')
+        letter -= L'a' - L'A';
+    return letter >= L'A' && letter <= L'Z' ? letter - L'A' : -1;
+}
+
+static void observe_grep_volume(WPARAM event, const DEV_BROADCAST_HDR *header)
+{
+    if ((event != DBT_DEVICEARRIVAL && event != DBT_DEVICEREMOVECOMPLETE) ||
+        !header || header->dbch_size < sizeof(DEV_BROADCAST_VOLUME) ||
+        header->dbch_devicetype != DBT_DEVTYP_VOLUME)
+        return;
+    const DEV_BROADCAST_VOLUME *volume = (const DEV_BROADCAST_VOLUME *)header;
+    LONG letters = (LONG)volume->dbcv_unitmask & ReadAcquire(&grep_volume_letters);
+    if (letters && !(volume->dbcv_flags & DBTF_NET)) {
+        for (size_t i = 0; i < ARRAYSIZE(grep_volume_versions); ++i) {
+            if (letters & (1L << i))
+                InterlockedIncrement(&grep_volume_versions[i]);
+        }
+        InterlockedIncrement(&grep_topology);
+    }
+}
+
+static LRESULT CALLBACK observe_grep_window(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                            UINT_PTR id, DWORD_PTR context)
+{
+    UNREFERENCED_PARAMETER(context);
+    if (message == WM_DEVICECHANGE)
+        observe_grep_volume(wparam, (const DEV_BROADCAST_HDR *)lparam);
+    else if (message == WM_NCDESTROY)
+        RemoveWindowSubclass(window, observe_grep_window, id);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
+
 static void refresh_grep_volumes(LONG generation)
 {
-    if (grep_volume_generation == generation)
+    LONG topology = ReadAcquire(&grep_topology);
+    if (grep_volume_generation == generation && grep_checked_topology == topology)
         return;
     grep_volume_generation = generation;
+    grep_checked_topology = topology;
     for (size_t slot = 0; slot < grep_scope_count; ++slot) {
         GREP_SCOPE *scope = &grep_scopes[slot];
         WCHAR name[ARRAYSIZE(scope->volume_name)] = {0};
         if (!scope->use_branches)
             continue;
+        LONG version = ReadAcquire(&grep_volume_versions[drive_letter_index(scope->path[0])]);
         if (scope->simulate_unmounted ||
             !GetVolumeNameForVolumeMountPointW(scope->path, name, ARRAYSIZE(name)))
             name[0] = 0;
-        if (wcscmp(scope->volume_name, name)) {
+        if (scope->volume_version != version || wcscmp(scope->volume_name, name)) {
             size_t retained = 0;
             for (size_t i = 0; i < grep_branch_count; ++i) {
                 if (path_is_descendant(scope->path, grep_branches[i].path))
@@ -540,6 +594,7 @@ static void refresh_grep_volumes(LONG generation)
             directory_search_close(scope->index);
             scope->index = NULL;
             scope->unavailable = S_OK;
+            scope->volume_version = version;
             wcscpy_s(scope->volume_name, ARRAYSIZE(scope->volume_name), name);
         }
     }
@@ -587,11 +642,9 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
             SUCCEEDED(IPersistFolder2_GetCurFolder(observer, &folder_id)) && folder_id &&
             SUCCEEDED(SHGetNameFromIDList(folder_id, SIGDN_FILESYSPATH, &location)) &&
             wcslen(location) == 3 && location[1] == L':' && location[2] == L'\\') {
-            WCHAR letter = location[0];
-            if (letter >= L'a' && letter <= L'z')
-                letter -= L'a' - L'A';
-            if (letter >= L'A' && letter <= L'Z')
-                InterlockedOr(&grep_observed_roots, 1L << (letter - L'A'));
+            int letter = drive_letter_index(location[0]);
+            if (letter >= 0)
+                InterlockedOr(&grep_observed_roots, 1L << letter);
         }
         CoTaskMemFree(location);
         CoTaskMemFree(folder_id);
@@ -615,11 +668,15 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         SUCCEEDED(SHGetNameFromIDList(root, SIGDN_FILESYSPATH, &path)) &&
         (scope = find_grep_scope(grep_scopes, grep_scope_count, path))) {
         LARGE_INTEGER start, end;
-        GREP_SEARCH_STATE state = { .generation = generation };
+        GREP_SEARCH_STATE state = { .epoch.generation = generation };
         INDEX_CANDIDATES matches = { .folder = root, .path = path };
         GREP_SCOPE *registered = scope;
-        if (scope->use_branches && !scope->volume_name[0])
-            goto release_folder;
+        if (scope->use_branches) {
+            if (!scope->volume_name[0])
+                goto release_folder;
+            state.epoch.volume = &grep_volume_versions[drive_letter_index(scope->path[0])];
+            state.epoch.version = scope->volume_version;
+        }
         /* In branch mode an unavailable root stays with Shell until the
            mounted volume changes. A child can retry on a new query. */
         if (FAILED(scope->unavailable) && (scope->unavailable_generation == generation ||
@@ -644,12 +701,12 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
         if (result == HRESULT_FROM_WIN32(ERROR_CANCELLED))
             InterlockedIncrement(&grep_cancelled_searches);
         if (SUCCEEDED(result)) {
-            if (ReadAcquire(&grep_generation) != generation || !ReadAcquire(&grep_enabled)) {
+            if (!grep_epoch_current(&state.epoch) || !ReadAcquire(&grep_enabled)) {
                 result = HRESULT_FROM_WIN32(ERROR_CANCELLED);
             } else {
                 INDEXED_ENUM *candidates = allocate_indexed_enum(matches.count);
                 if (candidates) {
-                    candidates->generation = generation;
+                    candidates->epoch = state.epoch;
                     memcpy(candidates->ids, matches.ids, matches.count * sizeof(*matches.ids));
                     matches.count = 0;
                     IEnumIDList_Release(*stock);
@@ -923,6 +980,9 @@ static DWORD remove_search_index(void)
     }
     if (!TryAcquireSRWLockExclusive(&grep_lock))
         return result ? result : ERROR_BUSY;
+    if (ReadAcquire(&grep_volume_letters) && !RemoveWindowSubclass(search_window, observe_grep_window, 0))
+        result = result ? result : ERROR_INVALID_STATE;
+    InterlockedExchange(&grep_volume_letters, 0);
     for (size_t i = 0; i < grep_scope_count; ++i) {
         directory_search_close(grep_scopes[i].index);
         grep_scopes[i].index = NULL;
@@ -974,9 +1034,13 @@ static DWORD enable_search_branches(size_t slot)
     if (!TryAcquireSRWLockExclusive(&grep_lock))
         return ERROR_BUSY;
     GREP_SCOPE *scope = &grep_scopes[slot];
-    if (wcslen(scope->path) == 3 && !ReadAcquire(&grep_enabled)) {
-        scope->use_branches = TRUE;
-        result = ERROR_SUCCESS;
+    int letter = drive_letter_index(scope->path[0]);
+    if (letter >= 0 && wcslen(scope->path) == 3 && !ReadAcquire(&grep_enabled)) {
+        if (ReadAcquire(&grep_volume_letters) || SetWindowSubclass(search_window, observe_grep_window, 0, 0)) {
+            InterlockedOr(&grep_volume_letters, 1L << letter);
+            scope->use_branches = TRUE;
+            result = ERROR_SUCCESS;
+        }
     }
     ReleaseSRWLockExclusive(&grep_lock);
     return result;
@@ -994,6 +1058,23 @@ static DWORD simulate_search_volume(size_t slot, BOOL unmounted)
     }
     ReleaseSRWLockExclusive(&grep_lock);
     return result;
+}
+
+static DWORD simulate_grep_volume_events(size_t slot, BOOL network)
+{
+    DWORD_PTR context;
+    int letter = drive_letter_index(grep_scopes[slot].path[0]);
+    if (letter < 0 || !GetWindowSubclass(search_window, observe_grep_window, 0, &context))
+        return ERROR_INVALID_STATE;
+    DEV_BROADCAST_VOLUME volume = {
+        .dbcv_size = sizeof(volume),
+        .dbcv_devicetype = DBT_DEVTYP_VOLUME,
+        .dbcv_unitmask = 1UL << letter,
+        .dbcv_flags = network ? DBTF_NET : 0
+    };
+    observe_grep_volume(DBT_DEVICEREMOVECOMPLETE, (const DEV_BROADCAST_HDR *)&volume);
+    observe_grep_volume(DBT_DEVICEARRIVAL, (const DEV_BROADCAST_HDR *)&volume);
+    return ERROR_SUCCESS;
 }
 
 static DWORD install_search_index(ATOM path)
@@ -1712,6 +1793,11 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                        HIWORD(message->lParam) < grep_scope_count) {
                 DWORD result = simulate_search_volume(HIWORD(message->lParam), LOWORD(message->lParam) == 87);
                 SetPropW(message->hwnd, L"stdio.lab.index-simulate-volume", (HANDLE)((UINT_PTR)result + 1));
+            } else if (message->hwnd == search_window &&
+                       (LOWORD(message->lParam) == 89 || LOWORD(message->lParam) == 90) &&
+                       HIWORD(message->lParam) < grep_scope_count) {
+                DWORD result = simulate_grep_volume_events(HIWORD(message->lParam), LOWORD(message->lParam) == 90);
+                SetPropW(message->hwnd, L"stdio.lab.index-volume-events", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {

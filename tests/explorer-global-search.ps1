@@ -8,7 +8,8 @@ param(
     [switch]$MutationRounds,
     [switch]$ReplaceBranch,
     [switch]$ExpectReplacementFallback,
-    [switch]$ReconnectVolume
+    [switch]$ReconnectVolume,
+    [switch]$VolumeEvents
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
@@ -19,6 +20,9 @@ if ($MutationRounds -and !$SecondVolumeRoot) { throw 'Mutation testing requires 
 if ($ReplaceBranch -and (!$MutationRounds -or !$SecondVolumeBranches)) { throw 'Replacement requires branch mutation rounds.' }
 if ($ExpectReplacementFallback -and !$ReplaceBranch) { throw 'Replacement fallback requires a replacement round.' }
 if ($ReconnectVolume -and (!$SecondVolumeBranches -or $MutationRounds)) { throw 'Reconnect requires branch mode in a separate series.' }
+if ($VolumeEvents -and (!$SecondVolumeBranches -or !$MutationRounds -or $ReplaceBranch)) {
+    throw 'Device events require branch mutation rounds without branch replacement.'
+}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
@@ -122,6 +126,7 @@ try {
     $rounds = if ($MutationRounds) { 'Initial', 'RenamedOldName', 'DeletedOldName', 'RenamedNewName' } else { 'Initial' }
     if ($ReplaceBranch) { $rounds += 'ReplacedBranch' }
     if ($ReconnectVolume) { $rounds = 'Initial','VolumeAbsent','VolumeReturned' }
+    if ($VolumeEvents) { $rounds += 'NetworkDeviceEvent','VolumeDeviceEvents','OtherVolumeDuringSearch' }
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
@@ -181,6 +186,21 @@ try {
                 if ($ret) { throw "Could not restore mount observations: $ret" }
                 $expectedPaths = @($source, $other, $stockFile, $extraFile, $unsupportedFile)
             }
+            { $_ -in 'NetworkDeviceEvent','VolumeDeviceEvents' } {
+                $command = if ($phase -eq 'NetworkDeviceEvent') { 90 } else { 89 }
+                $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+$command),'stdio.lab.index-volume-events')
+                if ($ret) { throw "Could not simulate volume notifications: $ret" }
+                $queryName = $renamedName
+                $expectedPaths = @($renamedLink)
+                $forbiddenPaths = @($source, $other, $extraFile, $stockFile, $unsupportedFile)
+            }
+            'OtherVolumeDuringSearch' {
+                $location = $expectedFolder = $first
+                $expectedPaths = @($source)
+                $forbiddenPaths = @($other, $renamedLink)
+                $expectedBranchHits = 0
+                [void][ExplorerProcessProbe]::LabCommand($window,$owner,$dll,51,'stdio.lab.index-pause')
+            }
         }
         $view.Navigate2($location)
         $clock.Restart()
@@ -200,6 +220,16 @@ try {
         $clock.Restart()
         $searchValue.SetValue($query)
         $callTime=$clock.Elapsed.TotalMilliseconds
+        if ($phase -eq 'OtherVolumeDuringSearch') {
+            $checkpoint = [Diagnostics.Stopwatch]::StartNew()
+            do {
+                $paused = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,52,'stdio.lab.index-paused')
+                if (!$paused) { Start-Sleep -Milliseconds 10 }
+            } until ($paused -or $checkpoint.ElapsedMilliseconds -ge 1200)
+            if (!$paused) { throw 'The local index did not reach its checkpoint.' }
+            $ret = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536+89),'stdio.lab.index-volume-events')
+            if ($ret) { throw "Could not simulate notifications during search: $ret" }
+        }
         $found=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         $foundAt=@{}
         do {
@@ -242,14 +272,14 @@ try {
         $secondSkipped -= [long]$counters.secondSkipped
         $branchHits -= [long]$counters.branchHits
         $counters = $stats
-        $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -notin 'Initial','VolumeReturned') { 0 } else { 1 }
+        $expectedRootAttempts = if ($SecondVolumeBranches -and $phase -notin 'Initial','VolumeReturned','VolumeDeviceEvents') { 0 } else { 1 }
         $volumeFallback = $SecondVolumeRoot -and !$secondHits -and
             $secondAttempts -eq $expectedRootAttempts -and $secondSkipped -gt 0
-        if ($phase -eq 'VolumeAbsent') {
+        if ($phase -in 'VolumeAbsent','OtherVolumeDuringSearch') {
             $volumeFallback = !$secondHits -and !$secondAttempts -and !$secondSkipped -and
                 $registered.Substring(0, 1) -notin $crawled
         }
-        $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch'
+        $needsFirstHit = $phase -notin 'RenamedNewName','ReplacedBranch','NetworkDeviceEvent','VolumeDeviceEvents'
         if ($found.Count -ne $expectedPaths.Count -or
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
             (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
@@ -273,9 +303,9 @@ try {
                 }
                 $fullRefreshes = $refreshedDirectories = $null
             } elseif (!$available -or $fullRefreshes -ne $expectedFull -or
-                ($phase -eq 'VolumeReturned' -and $refreshedDirectories -ne 0) -or
+                ($phase -in 'VolumeReturned','VolumeDeviceEvents' -and $refreshedDirectories -ne 0) -or
                 ($phase -eq 'RenamedOldName' -and $refreshedDirectories -lt 1) -or
-                ($phase -in 'DeletedOldName','RenamedNewName','ReplacedBranch' -and $refreshedDirectories -lt 2)) {
+                ($phase -in 'DeletedOldName','RenamedNewName','ReplacedBranch','NetworkDeviceEvent' -and $refreshedDirectories -lt 2)) {
                 throw ("Unexpected snapshot stats for {0}: full {1}, local {2}." -f $phase, $fullRefreshes, $refreshedDirectories)
             }
         }
