@@ -477,6 +477,7 @@ static WCHAR grep_query[EXACT_NAME_LIMIT + 32];
 static volatile LONG grep_enabled, grep_hits, grep_status;
 static volatile LONG grep_pause_request, grep_pause_started, grep_cancelled_searches;
 static volatile LONG grep_observe_roots, grep_observed_roots;
+static volatile LONG64 grep_root_start, grep_root_ticks[26];
 static volatile LONG64 grep_lookup_us;
 static volatile LONG64 grep_candidates_ready;
 static LARGE_INTEGER grep_frequency;
@@ -643,8 +644,12 @@ static HRESULT grep_enum_folder(void *query, IShellFolder *folder)
             SUCCEEDED(SHGetNameFromIDList(folder_id, SIGDN_FILESYSPATH, &location)) &&
             wcslen(location) == 3 && location[1] == L':' && location[2] == L'\\') {
             int letter = drive_letter_index(location[0]);
-            if (letter >= 0)
+            if (letter >= 0) {
+                LARGE_INTEGER now;
+                if (!ReadAcquire64(&grep_root_ticks[letter]) && QueryPerformanceCounter(&now))
+                    InterlockedCompareExchange64(&grep_root_ticks[letter], now.QuadPart, 0);
                 InterlockedOr(&grep_observed_roots, 1L << letter);
+            }
         }
         CoTaskMemFree(location);
         CoTaskMemFree(folder_id);
@@ -1760,6 +1765,12 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 SetPropW(message->hwnd, L"stdio.lab.index-first-next-tick",
                          (HANDLE)((UINT_PTR)ReadAcquire64(&grep_first_next) + 1));
             } else if (message->hwnd == search_window && grep_enum_call && message->lParam == 77) {
+                LARGE_INTEGER now = {0};
+                InterlockedExchange(&grep_observe_roots, FALSE);
+                for (size_t i = 0; i < ARRAYSIZE(grep_root_ticks); ++i)
+                    InterlockedExchange64(&grep_root_ticks[i], 0);
+                QueryPerformanceCounter(&now);
+                InterlockedExchange64(&grep_root_start, now.QuadPart);
                 InterlockedExchange(&grep_observed_roots, 0);
                 InterlockedExchange(&grep_observe_roots, TRUE);
                 SetPropW(message->hwnd, L"stdio.lab.index-observe-roots", (HANDLE)(UINT_PTR)1);
@@ -1811,6 +1822,13 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                     ReleaseSRWLockShared(&grep_lock);
                 }
                 SetPropW(message->hwnd, L"stdio.lab.index-scope-retained", (HANDLE)(result + 1));
+            } else if (message->hwnd == search_window && LOWORD(message->lParam) == 92 &&
+                       HIWORD(message->lParam) < ARRAYSIZE(grep_root_ticks)) {
+                LONG64 start = ReadAcquire64(&grep_root_start);
+                LONG64 tick = ReadAcquire64(&grep_root_ticks[HIWORD(message->lParam)]);
+                UINT_PTR result = start && tick >= start ?
+                    (UINT_PTR)((tick - start) * 1000000 / grep_frequency.QuadPart) + 1 : 0;
+                SetPropW(message->hwnd, L"stdio.lab.index-root-first-us", (HANDLE)(result + 1));
             } else if (message->hwnd == search_window && (message->lParam == 70 || message->lParam == 76)) {
                 DWORD result = ERROR_SUCCESS;
                 if (message->lParam == 76 && !search_timer_observer) {

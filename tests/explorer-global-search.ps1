@@ -11,7 +11,9 @@ param(
     [switch]$ReconnectVolume,
     [switch]$VolumeEvents,
     [switch]$PhysicalReconnect,
-    [switch]$CheckFallbackRelease
+    [switch]$CheckFallbackRelease,
+    [switch]$MeasureVolumeArrival,
+    [ValidateRange(1, 180)][int]$SearchTimeoutSeconds = 25
 )
 
 # Run with Windows PowerShell -STA on an interactive desktop.
@@ -288,12 +290,22 @@ try {
                 }
             } catch [Runtime.InteropServices.COMException] {}
             if ($found.Count -lt $expectedPaths.Count) { Start-Sleep -Milliseconds 100 }
-        } while ($found.Count -lt $expectedPaths.Count -and $clock.ElapsedMilliseconds -lt 25000)
+        } while ($found.Count -lt $expectedPaths.Count -and $clock.Elapsed.TotalSeconds -lt $SearchTimeoutSeconds)
         $mask=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,78,'stdio.lab.index-roots')
         $crawled=@(0..25 | Where-Object {$mask -band (1 -shl $_)} | ForEach-Object {[string][char](65+$_)})
         $elapsed=$clock.Elapsed.TotalMilliseconds
         $proc.Refresh()
         $cpu=$proc.TotalProcessorTime.TotalMilliseconds-$cpuBefore
+        $arrival = $null
+        if ($MeasureVolumeArrival) {
+            $arrival = @{}
+            foreach ($letter in $crawled) {
+                $slot = [int][char]$letter - [int][char]'A'
+                $tick = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,(65536*$slot+92),'stdio.lab.index-root-first-us')
+                if (!$tick) { throw "No timestamp for observed drive $letter." }
+                $arrival[$letter] = ($tick - 1) / 1000.0
+            }
+        }
         $firstHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,80,'stdio.lab.index-scope-hits')
         $totalHits=[ExplorerProcessProbe]::LabCommand($window,$owner,$dll,33,'stdio.lab.index-hits')
         $secondHits=0
@@ -327,7 +339,10 @@ try {
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
             (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
             ($SecondVolumeBranches -and (!$volumeFallback -or $branchHits -ne $expectedBranchHits))) {
-            throw "Unexpected search counts: results $($found.Count)/$($expectedPaths.Count), hits $firstHits/$secondHits, branch hits $branchHits, attempts $secondAttempts, skips $secondSkipped."
+            throw (("Unexpected search counts in {0}: results {1}/{2}, first scope found {3}, second scope found {4}, " +
+                "observed crawl roots [{5}], index hits {6}/{7}, branch hits {8}, attempts {9}, skips {10}, busy {11}.") -f
+                $phase, $found.Count, $expectedPaths.Count, $found.Contains($source), $found.Contains($other),
+                ($crawled -join ','), $firstHits, $secondHits, $branchHits, $secondAttempts, $secondSkipped, $view.Busy)
         }
         $fullRefreshes = $null
         $refreshedDirectories = $null
@@ -367,6 +382,7 @@ try {
             BranchRefreshedDirectories=$refreshedDirectories
             FallbackRootRetained=$retainedRoot
             CrawledDriveRoots=$crawled
+            FirstObservedRootMs=$arrival
             FirstScopeHits=$firstHits
             SecondScopeHits=$secondHits
             SecondScopeAttempts=$secondAttempts
