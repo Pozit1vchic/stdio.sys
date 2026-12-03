@@ -16,6 +16,8 @@ param(
     [ValidateSet('Stock','Indexed')][string]$NestedFallback,
     [switch]$RecoverNestedParent,
     [ValidatePattern('^[A-Z]{1,26}$')][string]$NativeScopeOrder,
+    [switch]$RegisteredScopeSearch,
+    [ValidateRange(1,8)][int]$RegisteredScopeRounds = 1,
     [ValidateRange(1, 180)][int]$SearchTimeoutSeconds = 25
 )
 
@@ -33,6 +35,9 @@ if ($VolumeEvents -and (!$SecondVolumeBranches -or !$MutationRounds -or $Replace
 if ($PhysicalReconnect -and !$ReconnectVolume) { throw 'Physical reconnect requires the reconnect series.' }
 if ($CheckFallbackRelease -and !$SecondVolumeBranches) { throw 'Fallback release requires branch mode.' }
 if ($NativeScopeOrder -and $Active) { throw 'Explicit native scopes are a stock Explorer control.' }
+if ($RegisteredScopeSearch -and ($Active -or $NativeScopeOrder -or $SecondVolumeRoot -or $NestedFallback)) {
+    throw 'The restricted search is a stock control using two fixture directories.'
+}
 if ($NestedFallback -and (!$Active -or $SecondVolumeRoot)) {
     throw 'Nested fallback requires active search with a separately registered test directory.'
 }
@@ -51,9 +56,11 @@ Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -Path (Join-Path $PSScriptRoot 'explorer-process-probe.cs')
 $shell=New-Object -ComObject Shell.Application
 $computer=$shell.Namespace(17).Self.Path
-if ($NativeScopeOrder) {
+if ($NativeScopeOrder -or $RegisteredScopeSearch) {
     $helperPath = Join-Path (Split-Path -Parent $LabSearchDll) 'stdio_search_scope_lab.exe'
     $nativeScopeHelper = (Resolve-Path -LiteralPath $helperPath).ProviderPath
+}
+if ($NativeScopeOrder) {
     $mountedRoots = @($shell.Namespace(17).Items() | ForEach-Object { [string]$_.Path } |
         Where-Object { $_ -match '^[A-Za-z]:\\$' })
     $nativeRoots = @($NativeScopeOrder.ToCharArray() | ForEach-Object { "${_}:\" })
@@ -118,6 +125,11 @@ try {
     if ($SecondVolumeRoot) { $expectedPaths += @($extraFile, $unsupportedFile) }
     if ($NestedFallback) { $expectedPaths += $extraFile }
     $outsideScope = @()
+    if ($RegisteredScopeSearch) {
+        $nativeRoots = @($first,$second)
+        $outsideScope = @($stockFile)
+        $expectedPaths = @($source,$other)
+    }
     if ($NativeScopeOrder -and $nativeRoots.Count -eq 1) {
         $outsideScope = @($expectedPaths | Where-Object { [IO.Path]::GetPathRoot($_) -ne $nativeRoots[0] })
         $expectedPaths = @($expectedPaths | Where-Object { [IO.Path]::GetPathRoot($_) -eq $nativeRoots[0] })
@@ -192,6 +204,9 @@ try {
     if ($ReconnectVolume) { $rounds = 'Initial','VolumeAbsent','VolumeReturned' }
     if ($VolumeEvents) { $rounds += 'NetworkDeviceEvent','VolumeDeviceEvents','OtherVolumeDuringSearch' }
     if ($RecoverNestedParent) { $rounds = 'Initial','ParentRecovered' }
+    if ($RegisteredScopeSearch -and $RegisteredScopeRounds -gt 1) {
+        $rounds = @('Initial') + @(2..$RegisteredScopeRounds | ForEach-Object { "Warm$_" })
+    }
     $counters = @{}
     foreach ($phase in $rounds) {
         $queryName = $name
@@ -315,8 +330,8 @@ try {
         $proc.Refresh()
         $cpuBefore=$proc.TotalProcessorTime.TotalMilliseconds
         $clock.Restart()
-        if ($NativeScopeOrder) {
-            & $nativeScopeHelper ($window.ToInt64().ToString('X')) $owner $NativeScopeOrder $queryName
+        if ($NativeScopeOrder -or $RegisteredScopeSearch) {
+            & $nativeScopeHelper ($window.ToInt64().ToString('X')) $owner $queryName @nativeRoots
             if ($LASTEXITCODE) { throw "Native scope navigation failed: $LASTEXITCODE" }
         } else {
             $searchValue.SetValue($query)
@@ -403,10 +418,11 @@ try {
             ($Active -and (($needsFirstHit -and !$firstHits) -or (!$secondHits -and !$volumeFallback))) -or
             (!$Active -and $totalHits) -or $totalHits -ne ($firstHits+$secondHits+$branchHits) -or
             ($SecondVolumeBranches -and (!$volumeFallback -or $branchHits -ne $expectedBranchHits))) {
+            $indexStatus = [ExplorerProcessProbe]::LabCommand($window,$owner,$dll,35,'stdio.lab.index-status')
             throw (("Unexpected search counts in {0}: results {1}/{2}, first scope found {3}, second scope found {4}, " +
-                "observed crawl roots [{5}], index hits {6}/{7}, branch hits {8}, attempts {9}, skips {10}, busy {11}.") -f
+                "observed crawl roots [{5}], index hits {6}/{7}, branch hits {8}, attempts {9}, skips {10}, busy {11}, status 0x{12:X8}.") -f
                 $phase, $found.Count, $expectedPaths.Count, $found.Contains($source), $found.Contains($other),
-                ($crawled -join ','), $firstHits, $secondHits, $branchHits, $secondAttempts, $secondSkipped, $view.Busy)
+                ($crawled -join ','), $firstHits, $secondHits, $branchHits, $secondAttempts, $secondSkipped, $view.Busy, $indexStatus)
         }
         $fullRefreshes = $null
         $refreshedDirectories = $null
@@ -488,7 +504,7 @@ try {
             BusyAtExit=$view.Busy
             FirstScope=$found.Contains($source)
             SecondScope=$found.Contains($other)
-        } | ConvertTo-Json -Compress:($MutationRounds -or $ReconnectVolume -or $RecoverNestedParent)
+        } | ConvertTo-Json -Compress:($MutationRounds -or $ReconnectVolume -or $RecoverNestedParent -or $RegisteredScopeSearch)
     }
 } finally {
     $restoreError=$null

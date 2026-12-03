@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-static HRESULT create_search_pidl(PCWSTR order, PCWSTR name, PIDLIST_ABSOLUTE *pidl)
+static HRESULT create_search_pidl(wchar_t **paths, UINT count, PCWSTR name, PIDLIST_ABSOLUTE *pidl)
 {
     PIDLIST_ABSOLUTE roots[26] = {0};
     IShellItemArray *scope = NULL;
@@ -19,18 +19,17 @@ static HRESULT create_search_pidl(PCWSTR order, PCWSTR name, PIDLIST_ABSOLUTE *p
     IQuerySolution *solution = NULL;
     ICondition *condition = NULL;
     wchar_t query[256];
-    UINT count = (UINT)wcslen(order);
     HRESULT hr = E_INVALIDARG;
     if (!count || count > ARRAYSIZE(roots) ||
         swprintf_s(query, ARRAYSIZE(query), L"System.FileName:=\"%ls\"", name) < 0)
         return hr;
     for (UINT i = 0; i < count; ++i) {
-        wchar_t root[] = {order[i], L':', L'\\', 0};
-        if (order[i] < L'A' || order[i] > L'Z') {
+        PCWSTR path = paths[i];
+        if (wcslen(path) < 3 || path[1] != L':' || path[2] != L'\\') {
             hr = E_INVALIDARG;
             goto done;
         }
-        hr = SHParseDisplayName(root, NULL, &roots[i], 0, NULL);
+        hr = SHParseDisplayName(path, NULL, &roots[i], 0, NULL);
         if (FAILED(hr))
             goto done;
     }
@@ -117,7 +116,7 @@ static HRESULT navigate_search(HWND window, PCIDLIST_ABSOLUTE pidl)
 
 int wmain(int argc, wchar_t **argv)
 {
-    if (argc != 5)
+    if (argc < 5)
         return 2;
     HWND window = (HWND)(UINT_PTR)_wcstoui64(argv[1], NULL, 16);
     DWORD pid;
@@ -127,7 +126,7 @@ int wmain(int argc, wchar_t **argv)
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     if (SUCCEEDED(hr)) {
         PIDLIST_ABSOLUTE pidl = NULL;
-        hr = create_search_pidl(argv[3], argv[4], &pidl);
+        hr = create_search_pidl(argv + 4, (UINT)(argc - 4), argv[3], &pidl);
         if (SUCCEEDED(hr))
             hr = navigate_search(window, pidl);
         CoTaskMemFree(pidl);
