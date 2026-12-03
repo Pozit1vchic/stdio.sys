@@ -7,6 +7,7 @@ param(
     [ValidateSet('FileSystem', 'Shell')][string]$RenameMethod = 'FileSystem',
     [string]$LabSearchDll,
     [switch]$CheckSearchFallback,
+    [switch]$CheckSearchReactivation,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
     [switch]$CompareFastClosure,
@@ -49,6 +50,9 @@ if ($CheckIndexCancellation -and (!$CompareAdaptiveTimer -or !$CheckSearchReplac
 }
 if ($SearchRename) { $Search = $true }
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
+if ($CheckSearchReactivation -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex -or $Rounds -lt 2)) {
+    throw 'Reactivation requires paired search-timer rounds without the index experiment.'
+}
 if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $CheckSearchFallback)) {
     throw 'Short timer measurements require the active exact search lab.'
 }
@@ -319,6 +323,15 @@ function Read-RenameResult {
     }
 }
 
+function Restore-NativeSearchTimer {
+    $removed = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 19, 'stdio.lab.search-remove')
+    if ($removed) { throw "Could not restore the native search calls, Win32 error $removed." }
+    if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5)) -ne $originalNotify -or
+        [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7)) -ne $originalTimer) {
+        throw 'The native search calls were not restored.'
+    }
+}
+
 try {
     [void][IO.Directory]::CreateDirectory($target)
     [void][IO.Directory]::CreateDirectory($control)
@@ -424,6 +437,11 @@ try {
         [void](Wait-TestValue {
             !$view.Busy -and $view.Document.Folder.Self.Path -eq $control
         } "Explorer did not return to the control folder before round $round.")
+        if ($CheckSearchReactivation -and $round -gt 1) {
+            Restore-NativeSearchTimer
+            $install = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 15, 'stdio.lab.search-install')
+            if ($install) { throw "The search timer could not reactivate in round $round, Win32 error $install." }
+        }
         if ($CheckIndexRename -and $round -gt 1) {
             $from = if ($round % 2) { $renamedName } else { $originalName }
             $to = if ($round % 2) { $originalName } else { $renamedName }
@@ -846,12 +864,7 @@ try {
                 if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $indexCall, 5)) -ne
                     $originalIndexCall) { throw 'The native search enumerator was not restored.' }
             }
-            $removed = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 19, 'stdio.lab.search-remove')
-            if ($removed) { throw "Could not restore the native search calls, Win32 error $removed." }
-            if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5)) -ne $originalNotify -or
-                [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7)) -ne $originalTimer) {
-                throw 'The native search calls were not restored.'
-            }
+            Restore-NativeSearchTimer
         } catch {
             $labCleanupError = $_
         }

@@ -952,11 +952,12 @@ static DWORD install_search_timer(HWND window)
     BYTE *shell = (BYTE *)GetModuleHandleW(L"shell32.dll"), *notify, *timer, *stub;
     DWORD ignore, error;
     HMODULE pinned;
+    SEARCH_TIMER original_timer;
     uintptr_t low, high, notify_target = (uintptr_t)search_notify, timer_target = (uintptr_t)search_timer;
     MEM_ADDRESS_REQUIREMENTS range = {0};
     MEM_EXTENDED_PARAMETER parameter = {0};
     int32_t relative;
-    if (search_window)
+    if (search_window && (search_window != window || search_thread != GetCurrentThreadId()))
         return ERROR_ALREADY_EXISTS;
     if (!length || length >= ARRAYSIZE(process) ||
         !(name = wcsrchr(process, L'\\')) || _wcsicmp(name + 1, L"explorer.exe"))
@@ -965,11 +966,17 @@ static DWORD install_search_timer(HWND window)
         return ERROR_REVISION_MISMATCH;
     notify = shell + SEARCH_NOTIFY_CALL;
     timer = shell + SEARCH_TIMER_CALL;
-    stock_search_timer = *(SEARCH_TIMER *)(shell + SEARCH_TIMER_SLOT);
+    original_timer = *(SEARCH_TIMER *)(shell + SEARCH_TIMER_SLOT);
     if (memcmp(notify, search_notify_code, sizeof(search_notify_code)) ||
         memcmp(timer, search_timer_code, sizeof(search_timer_code)) ||
-        stock_search_timer != (SEARCH_TIMER)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetTimer"))
+        original_timer != (SEARCH_TIMER)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetTimer"))
         return ERROR_REVISION_MISMATCH;
+    if (search_window) {
+        /* Restoration leaves the original trampolines valid for calls already in flight. */
+        if (shell != search_shell || original_timer != stock_search_timer)
+            return ERROR_REVISION_MISMATCH;
+        goto activate;
+    }
 
     low = (uintptr_t)(shell + SEARCH_NOTIFY_TARGET) - INT32_MAX + 0xFFFF;
     high = (uintptr_t)timer + INT32_MAX;
@@ -996,12 +1003,14 @@ static DWORD install_search_timer(HWND window)
         return error;
     }
     stock_search_notify = (SEARCH_NOTIFY)(stub + SEARCH_STOCK_NOTIFY);
+    stock_search_timer = original_timer;
     search_window = window;
     search_thread = GetCurrentThreadId();
     search_shell = shell;
     search_notify_operand = (int32_t)((intptr_t)stub - (intptr_t)(notify + sizeof(search_notify_code)));
     search_timer_operand = (int32_t)((intptr_t)(stub + SEARCH_TIMER_POINTER) -
                                      (intptr_t)(timer + sizeof(search_timer_code)));
+activate:
     error = write_search_operands(notify, timer, search_notify_operand, search_timer_operand);
     if (error)
         remove_search_timer();
