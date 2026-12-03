@@ -235,6 +235,7 @@ static SEARCH_TIMER stock_search_timer;
 static HWND search_window;
 static BYTE *search_shell;
 static HANDLE search_activation;
+static BOOL search_close_observer;
 static int32_t search_notify_operand, search_timer_operand;
 static DWORD search_thread;
 static volatile LONG search_timer_delay, search_timer_hits;
@@ -944,6 +945,30 @@ static DWORD write_search_operands(BYTE *notify, BYTE *timer, int32_t notify_ope
 }
 
 static DWORD remove_search_timer(void);
+static LRESULT CALLBACK observe_search_window_close(HWND window, UINT message, WPARAM wparam,
+                                                    LPARAM lparam, UINT_PTR id, DWORD_PTR context);
+
+static DWORD stop_search_timer(HWND window)
+{
+    DWORD error = remove_search_timer();
+    if (search_close_observer) {
+        if (RemoveWindowSubclass(window, observe_search_window_close, 0))
+            search_close_observer = FALSE;
+        else if (!error)
+            error = ERROR_INVALID_STATE;
+    }
+    return error ? error : explorer_activation_end(&search_activation);
+}
+
+static LRESULT CALLBACK observe_search_window_close(HWND window, UINT message, WPARAM wparam,
+                                                    LPARAM lparam, UINT_PTR id, DWORD_PTR context)
+{
+    (void)id;
+    (void)context;
+    if (message == WM_NCDESTROY)
+        stop_search_timer(window);
+    return DefSubclassProc(window, message, wparam, lparam);
+}
 
 /* The compatibility regression builds an isolated DLL with a different value. */
 #ifndef STDIO_SEARCH_TIMER_BUILD
@@ -1061,8 +1086,13 @@ static DWORD install_search_timer(HWND window, PCWSTR guard_directory)
                                      (intptr_t)(timer + sizeof(search_timer_code)));
 activate:
     error = write_search_operands(notify, timer, search_notify_operand, search_timer_operand);
-    if (error && !remove_search_timer())
-        explorer_activation_end(&search_activation);
+    if (!error && guard_directory) {
+        search_close_observer = SetWindowSubclass(window, observe_search_window_close, 0, 0);
+        if (!search_close_observer)
+            error = ERROR_INVALID_STATE;
+    }
+    if (error)
+        stop_search_timer(window);
     return error;
 }
 
@@ -1839,9 +1869,7 @@ __declspec(dllexport) LRESULT CALLBACK ShellStreamLabWindowHook(int code, WPARAM
                 SetPropW(message->hwnd, L"stdio.lab.search-delay",
                          (HANDLE)((UINT_PTR)ReadAcquire(&search_timer_last) + 1));
             } else if (message->hwnd == search_window && message->lParam == 19) {
-                DWORD result = remove_search_timer();
-                if (!result)
-                    result = explorer_activation_end(&search_activation);
+                DWORD result = stop_search_timer(message->hwnd);
                 SetPropW(message->hwnd, L"stdio.lab.search-remove", (HANDLE)((UINT_PTR)result + 1));
             } else if (message->lParam == 20) {
                 DWORD result = install_copy_accounting(message->hwnd);

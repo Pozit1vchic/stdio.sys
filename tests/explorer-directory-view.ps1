@@ -914,17 +914,39 @@ try {
             [void][ExplorerViewOwner]::GetWindowThreadProcessId($peerWindow, [ref]$peerOwner)
             if (!$peerOwner -or $peerOwner -in $existing) { throw 'The second window was not isolated.' }
             try {
+                $peerProcess = Get-Process -Id $peerOwner
+                $peerShell = $peerProcess.Modules | Where-Object ModuleName -eq shell32.dll
+                $peerNotify = [IntPtr]::Add($peerShell.BaseAddress, $notifyOffset)
+                $peerTimer = [IntPtr]::Add($peerShell.BaseAddress, $timerOffset)
                 $peerMarker = Join-Path $guardDirectory "active-$peerOwner.guard"
                 $peerStatus = Invoke-SearchInstall $peerWindow $peerOwner
                 if ($peerStatus -or ![IO.File]::Exists($peerMarker)) {
                     throw "A healthy active process prevented a second activation (error $peerStatus)."
                 }
-                $peerStatus = [ExplorerProcessProbe]::LabCommand($peerWindow, $peerOwner, $labPath, 19, 'stdio.lab.search-remove')
-                if ($peerStatus -or [IO.File]::Exists($peerMarker) -or ![IO.File]::Exists($activationMarker)) {
-                    throw 'Removing the second activation did not preserve the first.'
-                }
-            } finally {
                 $peer.Quit()
+                $peer = $null
+                [void](Wait-TestValue {
+                    [uint32]$remainingOwner = 0
+                    [void][ExplorerViewOwner]::GetWindowThreadProcessId($peerWindow, [ref]$remainingOwner)
+                    $remainingOwner -ne $peerOwner -and ![IO.File]::Exists($peerMarker)
+                } 'Closing Explorer normally left an activation marker.')
+                if (![IO.File]::Exists($activationMarker)) {
+                    throw 'Closing the second window did not preserve the first activation.'
+                }
+                if (!$peerProcess.HasExited) {
+                    try {
+                        $restoredNotify = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($peerOwner, $peerNotify, 5))
+                        $restoredTimer = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($peerOwner, $peerTimer, 7))
+                        if ($restoredNotify -ne $originalNotify -or $restoredTimer -ne $originalTimer) {
+                            throw 'Closing the second window did not restore the native search instructions.'
+                        }
+                    } catch {
+                        if (!$peerProcess.HasExited) { throw }
+                    }
+                }
+                Write-Information 'Normal window close restored the second activation.' -InformationAction Continue
+            } finally {
+                if ($peer) { $peer.Quit() }
                 [IO.Directory]::Delete($peerDirectory)
             }
         }
@@ -1041,8 +1063,13 @@ try {
     }
     if ([IO.Directory]::Exists($control)) { [IO.Directory]::Delete($control) }
     if ($guardDirectory -and [IO.Directory]::Exists($guardDirectory)) {
-        if ($activationMarker) { [IO.File]::Delete($activationMarker) }
-        [IO.Directory]::Delete($guardDirectory)
+        try {
+            if ($activationMarker) { [IO.File]::Delete($activationMarker) }
+            if ($peerMarker) { [IO.File]::Delete($peerMarker) }
+            [IO.Directory]::Delete($guardDirectory)
+        } catch [IO.IOException] {
+            Write-Warning "The test state is still in use: $guardDirectory"
+        }
     }
     $labMapped = $false
     if ($labDirectory -and [IO.Directory]::Exists($labDirectory)) {
@@ -1055,6 +1082,9 @@ try {
             $labMapped = $true
         }
     }
-    if (!$labMapped -and [IO.Directory]::Exists($root)) { [IO.Directory]::Delete($root) }
+    if (!$labMapped -and [IO.Directory]::Exists($root) -and
+        !(Get-ChildItem -LiteralPath $root -Force | Select-Object -First 1)) {
+        [IO.Directory]::Delete($root)
+    }
     if ($labCleanupError) { throw $labCleanupError }
 }
