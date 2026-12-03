@@ -8,6 +8,7 @@ param(
     [string]$LabSearchDll,
     [switch]$CheckSearchFallback,
     [switch]$CheckSearchReactivation,
+    [switch]$CheckSearchProcessExit,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
     [switch]$CompareFastClosure,
@@ -52,6 +53,9 @@ if ($SearchRename) { $Search = $true }
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
 if ($CheckSearchReactivation -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex -or $Rounds -lt 2)) {
     throw 'Reactivation requires paired search-timer rounds without the index experiment.'
+}
+if ($CheckSearchProcessExit -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex)) {
+    throw 'Process-exit testing requires the search-timer experiment without the index.'
 }
 if (($CompareShortTimer -or $CheckSearchReplacement) -and (!$LabSearchDll -or $CheckSearchFallback)) {
     throw 'Short timer measurements require the active exact search lab.'
@@ -107,6 +111,9 @@ public static class ExplorerViewOwner
 {
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetShellWindow();
 
     [DllImport("user32.dll")]
     public static extern bool SetForegroundWindow(IntPtr window);
@@ -353,8 +360,10 @@ try {
         $labPath = Join-Path $labDirectory 'stdio_shell_lab.dll'
         [IO.File]::Copy((Resolve-Path -LiteralPath $LabSearchDll).ProviderPath, $labPath)
         $shellImage = $explorer.Modules | Where-Object ModuleName -eq shell32.dll
-        $notifyCall = [IntPtr]::Add($shellImage.BaseAddress, 0x2ABA7C)
-        $timerCall = [IntPtr]::Add($shellImage.BaseAddress, 0x180EB4)
+        $notifyOffset = 0x2ABA7C
+        $timerOffset = 0x180EB4
+        $notifyCall = [IntPtr]::Add($shellImage.BaseAddress, $notifyOffset)
+        $timerCall = [IntPtr]::Add($shellImage.BaseAddress, $timerOffset)
         $originalNotify = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5))
         $originalTimer = [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7))
         $install = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 15, 'stdio.lab.search-install')
@@ -853,6 +862,72 @@ try {
             [IO.File]::Move($renamedPath, $originalPath)
         }
         $result
+    }
+    if ($CheckSearchProcessExit) {
+        [void](Wait-TestValue { !$view.Busy -and $view.Document.Folder.Self.Path -eq $control })
+        $searchValue = Open-SearchBox
+        $baseline = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 18, 'stdio.lab.search-hits')
+        [void][ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 16, 'stdio.lab.search-mode')
+        $searchValue.SetValue(('System.FileName:="{0}"' -f $originalName))
+        $hits = [ExplorerProcessProbe]::LabCommand($window, $owner, $labPath, 18, 'stdio.lab.search-hits') - $baseline
+        if ($hits -ne 1 -or
+            [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $notifyCall, 5)) -eq $originalNotify -or
+            [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($owner, $timerCall, 7)) -eq $originalTimer) {
+            throw 'The experimental timer was not active before process termination.'
+        }
+
+        [uint32]$currentOwner = 0
+        [uint32]$desktopOwner = 0
+        [void][ExplorerViewOwner]::GetWindowThreadProcessId($window, [ref]$currentOwner)
+        [void][ExplorerViewOwner]::GetWindowThreadProcessId([ExplorerViewOwner]::GetShellWindow(), [ref]$desktopOwner)
+        if (!$desktopOwner -or $desktopOwner -eq $owner -or $currentOwner -ne $owner -or
+            $owner -in $openProcesses -or $explorer.HasExited) {
+            throw 'The original isolated Explorer is no longer the test window owner.'
+        }
+        foreach ($candidate in $shell.Windows()) {
+            $candidateWindow = [IntPtr]$candidate.HWND
+            [uint32]$candidateOwner = 0
+            [void][ExplorerViewOwner]::GetWindowThreadProcessId($candidateWindow, [ref]$candidateOwner)
+            if ($candidateOwner -eq $owner -and $candidateWindow -ne $window) {
+                throw 'The isolated Explorer now owns another window. Termination was skipped.'
+            }
+        }
+        $explorer.Kill()
+        if (!$explorer.WaitForExit(5000)) { throw 'The isolated Explorer did not exit.' }
+        $labReady = $false
+        $view = $null
+
+        $restartClock = [Diagnostics.Stopwatch]::StartNew()
+        $existing = @(Get-Process explorer | Select-Object -ExpandProperty Id)
+        Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$control`""
+        $view = Wait-TestValue { Find-TestWindow $shell $control } 'The Explorer restart did not open the fixture.'
+        $window = [IntPtr]$view.HWND
+        [uint32]$newOwner = 0
+        [void][ExplorerViewOwner]::GetWindowThreadProcessId($window, [ref]$newOwner)
+        if (!$newOwner -or $newOwner -in $existing -or $newOwner -eq $owner) {
+            throw 'The restarted fixture window did not get a fresh isolated Explorer.'
+        }
+        $restarted = Get-Process -Id $newOwner
+        $shellImage = $restarted.Modules | Where-Object ModuleName -eq shell32.dll
+        if (!$shellImage -or ($restarted.Modules | Where-Object ModuleName -eq 'stdio_shell_lab.dll')) {
+            throw 'Unexpected search modules in the restarted Explorer.'
+        }
+        $newNotifyCall = [IntPtr]::Add($shellImage.BaseAddress, $notifyOffset)
+        $newTimerCall = [IntPtr]::Add($shellImage.BaseAddress, $timerOffset)
+        if ([BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($newOwner, $newNotifyCall, 5)) -ne $originalNotify -or
+            [BitConverter]::ToString([ExplorerProcessProbe]::ReadCode($newOwner, $newTimerCall, 7)) -ne $originalTimer) {
+            throw 'The restarted Explorer did not have the original search code.'
+        }
+        $searchValue = Open-SearchBox
+        $searchValue.SetValue(('System.FileName:="{0}"' -f $originalName))
+        [void](Wait-TestValue {
+            if (!$view.LocationName.Contains($originalName)) { return }
+            $results = $view.Document.Folder.Items()
+            $match = if ($results.Count -eq 1) { $results.Item(0) }
+            $match -and $match.Path -eq (Join-Path $target $originalName)
+        } 'Native exact search did not return the expected result after restart.')
+        Write-Information ("Search process-exit check passed: restarted Explorer returned the native result in {0:N2} ms." -f
+                           $restartClock.Elapsed.TotalMilliseconds) -InformationAction Continue
     }
 } finally {
     $labCleanupError = $null
