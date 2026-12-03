@@ -4,6 +4,53 @@ using System.Runtime.InteropServices;
 
 public static class ExplorerProcessProbe
 {
+    public sealed class FolderWindowShowProbe : IDisposable
+    {
+        private const uint ObjectShow = 0x8002;
+        private readonly System.Collections.Generic.Dictionary<IntPtr, long> seen =
+            new System.Collections.Generic.Dictionary<IntPtr, long>();
+        private readonly WinEvent callback;
+        private readonly IntPtr hook;
+
+        private delegate void WinEvent(IntPtr hook, uint kind, IntPtr window, int obj, int child,
+            uint eventThread, uint time);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module,
+            WinEvent callback, uint process, uint thread, uint flags);
+        [DllImport("user32.dll")]
+        private static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int capacity);
+
+        public FolderWindowShowProbe()
+        {
+            callback = Observe;
+            hook = SetWinEventHook(ObjectShow, ObjectShow, IntPtr.Zero, callback, 0, 0, 2);
+            if (hook == IntPtr.Zero) throw new InvalidOperationException("Window events are unavailable.");
+        }
+
+        private void Observe(IntPtr source, uint kind, IntPtr window, int obj, int child, uint eventThread, uint time)
+        {
+            if (window == IntPtr.Zero || obj != 0 || child != 0 || seen.ContainsKey(window)) return;
+            var name = new System.Text.StringBuilder(32);
+            if (GetClassName(window, name, name.Capacity) != 0 && name.ToString() == "CabinetWClass")
+                seen.Add(window, System.Diagnostics.Stopwatch.GetTimestamp());
+        }
+
+        public long Find(IntPtr window)
+        {
+            long tick;
+            return seen.TryGetValue(window, out tick) ? tick : 0;
+        }
+
+        public void Dispose()
+        {
+            UnhookWinEvent(hook);
+            GC.KeepAlive(callback);
+        }
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibrary(string path);
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]

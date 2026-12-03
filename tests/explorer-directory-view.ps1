@@ -10,6 +10,7 @@ param(
     [switch]$CheckSearchReactivation,
     [switch]$CheckSearchProcessExit,
     [switch]$CheckSearchCrashGuard,
+    [switch]$ActivateOnWindowShow,
     [switch]$CheckSearchCompatibilityFallback,
     [switch]$CompareShortTimer,
     [switch]$CompareAdaptiveTimer,
@@ -56,6 +57,10 @@ if ($CheckSearchCrashGuard) {
     $CheckSearchReactivation = $true
     $CheckSearchProcessExit = $true
 }
+if ($ActivateOnWindowShow -and (!$LabSearchDll -or !$CheckSearchCrashGuard)) {
+    throw 'Window-show activation requires the isolated search crash-guard test.'
+}
+if ($ActivateOnWindowShow) { Add-Type -AssemblyName System.Windows.Forms }
 if ($CheckSearchFallback -and !$LabSearchDll) { throw 'Fallback requires the search lab.' }
 if ($CheckSearchReactivation -and (!$LabSearchDll -or $CheckSearchFallback -or $CompareSearchIndex -or $Rounds -lt 2)) {
     throw 'Reactivation requires paired search-timer rounds without the index experiment.'
@@ -365,8 +370,23 @@ try {
     [void][IO.Directory]::CreateDirectory($target)
     [void][IO.Directory]::CreateDirectory($control)
     $openProcesses = @(Get-Process explorer | Select-Object -ExpandProperty Id)
-    Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList "/separate,`"$control`""
-    $view = Wait-TestValue { Find-TestWindow $shell $control }
+    if ($ActivateOnWindowShow) {
+        $showProbe = [ExplorerProcessProbe+FolderWindowShowProbe]::new()
+        $launchTick = [Diagnostics.Stopwatch]::GetTimestamp()
+    }
+    $launchArguments = if ($ActivateOnWindowShow) { "`"$control`"" } else { "/separate,`"$control`"" }
+    try {
+        Start-Process (Join-Path $env:windir 'explorer.exe') -ArgumentList $launchArguments
+        $view = Wait-TestValue {
+            if ($showProbe) { [Windows.Forms.Application]::DoEvents() }
+            $candidate = Find-TestWindow $shell $control
+            if (!$candidate) { return }
+            if (!$showProbe -or $showProbe.Find([IntPtr]$candidate.HWND)) { return $candidate }
+        } 'The test Explorer window did not appear.'
+        if ($showProbe) { $showTick = $showProbe.Find([IntPtr]$view.HWND) }
+    } finally {
+        if ($showProbe) { $showProbe.Dispose(); $showProbe = $null }
+    }
     if ($MeasureViewDelivery) { $folderBrowser = [ExplorerFolderView]::Open($view) }
     $window = [IntPtr]$view.HWND
     [uint32]$owner = 0
@@ -402,6 +422,12 @@ try {
             }
         } elseif ($install) {
             throw "The search timer experiment refused to install, Win32 error $install."
+        }
+        if ($ActivateOnWindowShow) {
+            $activationTick = [Diagnostics.Stopwatch]::GetTimestamp()
+            $ticksPerMs = [Diagnostics.Stopwatch]::Frequency / 1000
+            Write-Information ('New Explorer window: launch to show {0:N2} ms, show to activation {1:N2} ms.' -f
+                (($showTick - $launchTick) / $ticksPerMs), (($activationTick - $showTick) / $ticksPerMs)) -InformationAction Continue
         }
     }
     $patcher = $explorer.Modules | Where-Object ModuleName -eq ExplorerPatcher.amd64.dll
