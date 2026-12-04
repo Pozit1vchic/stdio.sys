@@ -52,4 +52,4 @@ The English handoff documents were scanned for common credential patterns, email
 
 ## Source-code licensing
 
-No LICENSE, COPYING or NOTICE file was found among tracked files at the audited revision. Permission to copy, modify or incorporate the source code into Windows has not been established. The copyright holder must provide explicit licensing or permission before source-code reuse. The report presents observations for engineering evaluation.
+The project is released under the [MIT License](../LICENSE), copyright 2026 Pozit1vchic. The license permits use, modification and distribution subject to inclusion of its copyright and permission notice. Windows SDK components, system libraries and independently obtained diagnostic tools remain subject to their own terms.

@@ -10,7 +10,7 @@ The test machine ran Windows 11 build 28000 with ExplorerPatcher installed. Wind
 
 The most promising observation was a reduction in first-result latency for a narrowly defined exact-name search when a laboratory patch shortened the debounce timer. Other experiments exposed sequential multi-volume traversal and a tradeoff between latency and CPU in concurrent native copy operations. We would appreciate your assessment of whether these observations reproduce on supported Windows configurations and whether corresponding improvements could be implemented inside the existing Shell.
 
-The report and reproduction guide identify sample counts, measurement methods and limitations. ETL traces, binary dumps and other diagnostic artifacts have not been approved for publication. The repository currently has no explicit source-code license, so permission to incorporate its code must be obtained from the copyright holder.
+The report and reproduction guide identify sample counts, measurement methods and limitations. ETL traces, binary dumps and other diagnostic artifacts have not been approved for publication. The project is released under the MIT License. I welcome Microsoft’s use of these findings and implementations to improve Windows. If this research contributes to future File Explorer improvements, I would greatly appreciate an acknowledgment of my contribution.
 
 - Technical report: microsoft-report.md
 - Reproduction guide: reproduction.md
