@@ -8,7 +8,7 @@ The published Preview does not speed up Explorer. Findings below identify labora
 
 ## Search pipeline and debounce
 
-Tracing and breakpoints associated `CDefView::FilterByText` with a 500 ms timer and subsequent creation of a Shell results collection. For a 10,000-file fixture, twelve paired runs of an exact-name query reported first-result P50 of 661.82 ms in the stock path and 271.13 ms with a laboratory 100 ms timer. CPU P50 was 335.94 vs 273.44 ms, peak working set 135.55 vs 135.94 MiB and private bytes 84.92 vs 84.13 MiB. The follow-up canonical-name series measured 649.01 vs 269.07 ms and CPU 289.06 vs 312.50 ms. P95 for these particular paired series is not reported. The test gates the patch to an exact query and verifies restored bytes. See [test](../tests/explorer-directory-view.ps1), [lab implementation](../tests/shell_stream_lab.c), [history](https://github.com/Pozit1vchic/stdio.sys/commit/ef97fba) and the search sections in the measurement record.
+Tracing and breakpoints associated `CDefView::FilterByText` with a 500 ms timer and subsequent creation of a Shell results collection. For a 10,000-file fixture, twelve paired runs of an exact-name query reported first-result P50 of 661.82 ms in the stock path and 271.13 ms with a laboratory 100 ms timer. CPU P50 was 335.94 vs 273.44 ms, peak working set 135.55 vs 135.94 MiB and private bytes 84.92 vs 84.13 MiB. The follow-up canonical-name series measured 649.01 vs 269.07 ms and CPU 289.06 vs 312.50 ms. Nearest-rank P95, calculated from the retained first-result CSV samples, was 676.03 vs 282.40 ms in the first series and 706.98 vs 300.26 ms in the follow-up. Each group has 12 samples, so P95 equals the maximum. The test gates the patch to an exact query and verifies restored bytes. See [test](../tests/explorer-directory-view.ps1), [lab implementation](../tests/shell_stream_lab.c), [history](https://github.com/Pozit1vchic/stdio.sys/commit/ef97fba) and the search sections in the measurement record.
 
 A 10 ms timer improved isolated single queries but worsened replacement of an in-progress query, with first-result P50 250.79 to 416.22 ms and CPU 312.50 to 585.93 ms against 100 ms. Microsoft could evaluate adaptive debounce at the supported query boundary with cancellation and real keyboard input. This is a proposed design, and the timing results are tied to the modified host and limited query forms.
 
@@ -36,7 +36,7 @@ Shell recycle and restoration tests on six runs preserved file identity, hash an
 
 ETW of nine openings of a 40,000-file NTFS directory observed two distinct enumeration paths on the first opening. The initial result was detected at 201.65 ms and full count at 233.60 ms. The record does not establish that one pass blocks the UI or that sharing a snapshot is safe. See [navigation test](../tests/explorer-directory-view.ps1) and [benchmarks](benchmarks.md). Consider correlating filters, identity, updates and access context before reusing metadata.
 
-For folder properties on 4,000 files in eight nested directories, eight paired runs gave P50 235.43 ms stock and 241.42 ms laboratory, CPU 218.75 ms in both, peak working set 135.45 vs 131.21 MiB and private bytes 76.41 vs 76.89 MiB. The result does not establish an improvement. The lab [folder traversal](../tests/folder_walk_lab.c) requires further cancellation and progress equivalence. Investigate time around traversal and UI publication before replacing the native walker. P95 was not reported for this series.
+For folder properties on 4,000 files in eight nested directories, eight paired runs gave P50 235.43 ms stock and 241.42 ms laboratory, CPU 218.75 ms in both, peak working set 135.45 vs 131.21 MiB and private bytes 76.41 vs 76.89 MiB. The result does not establish an improvement. The lab [folder traversal](../tests/folder_walk_lab.c) requires further cancellation and progress equivalence. Investigate time around traversal and UI publication before replacing the native walker. Nearest-rank P95 calculated from the retained CSV was 983.13 vs 244.80 ms. Each group has eight samples, so P95 equals the maximum.
 
 ## Physical storage and I/O scheduling
 
@@ -48,4 +48,8 @@ The lab checks replacement of stale searches, releases watches on fallback, and 
 
 ## Privacy and handoff
 
-The tracked text was searched for common secret patterns and user-profile paths. This is a limited text scan, not a forensic audit. ETL, CSV, binary dumps, local build outputs and untracked research files require individual review before transfer. Those files may contain paths, identities and machine metadata. No external message has been sent.
+The English handoff documents were scanned for common credential patterns, email addresses and Windows user-profile paths. No matches were found. This targeted scan is not a forensic audit of the repository or Git history. ETL, CSV, binary dumps, local build outputs and untracked research files require individual review before transfer. Those files may contain paths, identities and machine metadata. No external message has been sent.
+
+## Source-code licensing
+
+No LICENSE, COPYING or NOTICE file was found among tracked files at the audited revision. Permission to copy, modify or incorporate the source code into Windows has not been established. The copyright holder must provide explicit licensing or permission before source-code reuse. The report presents observations for engineering evaluation.

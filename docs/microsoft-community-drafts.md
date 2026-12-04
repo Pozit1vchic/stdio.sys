@@ -2,7 +2,7 @@
 
 ## Exact-name search debounce
 
-On Windows 11 build 28000 with ExplorerPatcher and Windows Search disabled, we observed a 500 ms Explorer search debounce for a canonical exact-name query. An isolated experiment using 100 ms reduced first-result P50 from 661.82 to 271.13 ms on 10,000 files. A 10 ms setting regressed rapid query replacement. Could Windows Engineering evaluate an adaptive debounce with cancellation on a clean Windows build? Methods and caveats are in [the report](microsoft-report.md).
+On Windows 11 build 28000 with ExplorerPatcher and Windows Search disabled, we observed a 500 ms Explorer search debounce in the tested exact-name search path. An isolated experiment using 100 ms reduced first-result P50 from 661.82 to 271.13 ms on 10,000 files. A 10 ms setting regressed rapid query replacement. Could Windows Engineering evaluate an adaptive debounce with cancellation on a clean Windows build? Methods and caveats are in [the report](microsoft-report.md).
 
 ## Multi-volume search scheduling
 
